@@ -118,7 +118,8 @@ public class AuthService {
                     role,
                     user.getTotalCredits(),
                     user.getUsedCredits(),
-                    user.getRemainingCredits());
+                    user.getRemainingCredits(),
+                    user.getAvatarPath());
         }
 
         return new AuthResponse(rawToken, admin.getId(), null, admin.getUsername(), role, null, null, null);

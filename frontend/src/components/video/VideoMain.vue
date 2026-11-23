@@ -13,6 +13,9 @@ import { useConversationsStore } from '../../stores/conversations'
 import { useUserStore } from '../../stores/user'
 import { useVideosStore } from '../../stores/videos'
 import VideoReferenceImage from './VideoReferenceImage.vue'
+import ImageLightbox from '../ImageLightbox.vue'
+import AccountMenu from '../AccountMenu.vue'
+import UserAvatar from '../UserAvatar.vue'
 
 defineEmits(['open-sidebar'])
 
@@ -25,6 +28,7 @@ const videosStore = useVideosStore()
 
 const mode = ref('text')
 const prompt = ref('')
+const previewImage = ref('')
 const model = ref('')
 const durationSeconds = ref(5)
 const aspectRatio = ref('16:9')
@@ -51,11 +55,6 @@ const estimatedCredits = computed(() => {
   const unit = Number(selectedModel.value?.costPerSecond)
   if (!Number.isFinite(unit) || unit <= 0) return null
   return Math.ceil(unit * durationSeconds.value)
-})
-
-const avatarText = computed(() => {
-  const source = authStore.user?.email || authStore.user?.username || 'U'
-  return source.trim().charAt(0).toUpperCase() || 'U'
 })
 
 const busy = computed(() => {
@@ -129,20 +128,20 @@ function scrollToLatest() {
   })
 }
 
-function setMode(nextMode) {
+async function setMode(nextMode) {
   const conv = ensureVideoConversation()
   mode.value = nextMode
-  convStore.setConversationType(conv.id, nextMode === 'text' ? 'text2video' : 'image2video')
+  await convStore.setConversationType(conv.id, nextMode === 'text' ? 'text2video' : 'image2video')
   error.value = ''
   if (nextMode !== 'image') clearReference()
   if (nextMode !== 'url') clearReferenceUrls()
   nextTick(() => promptEl.value?.focus())
 }
 
-function ensureVideoConversation() {
+async function ensureVideoConversation() {
   const current = conversation.value
   if (current?.type === 'text2video' || current?.type === 'image2video') return current
-  return convStore.activateGenerationArea('video')
+  return await convStore.activateGenerationArea('video')
 }
 
 function clearReference() {
@@ -322,7 +321,7 @@ async function submit() {
 
   const conversationType = mode.value === 'text' ? 'text2video' : 'image2video'
   const conv = ensureVideoConversation()
-  convStore.setConversationType(conv.id, conversationType)
+  await convStore.setConversationType(conv.id, conversationType)
   const exchange = convStore.addExchange(conv.id, {
     prompt: text,
     sourceImage: mode.value === 'image'
@@ -446,14 +445,17 @@ function resultUrl(path) {
 }
 
 async function initialize() {
+  await userStore.initSession()
   const ownerKey = authStore.user?.email || userStore.keyCode
   if (ownerKey) convStore.bindKeyCode(ownerKey)
-  ensureVideoConversation()
   const results = await Promise.allSettled([
     videosStore.loadModels(),
     videosStore.loadHistory(),
     convStore.loadRemote()
   ])
+  if (results[2].status === 'fulfilled' && results[2].value) {
+    await convStore.activateGenerationArea('video', { createIfMissing: false })
+  }
   convStore.syncVideoTasks(videosStore.tasks)
   const failure = results.find(result => result.status === 'rejected')
   if (failure && !videosStore.tasks.length) {
@@ -484,7 +486,7 @@ onUnmounted(() => {
       </div>
       <div class="account-summary">
         <span class="credit-count">{{ userStore.remainingCredits }} 积分</span>
-        <span class="user-avatar" :title="authStore.user?.email || '账号'">{{ avatarText }}</span>
+        <AccountMenu />
       </div>
     </header>
 
@@ -502,7 +504,7 @@ onUnmounted(() => {
 
       <article v-for="exchange in exchanges" :key="exchange.id" class="task-thread">
         <div class="message user-message">
-          <div class="avatar user">你</div>
+          <div class="avatar user"><UserAvatar :size="34" /></div>
           <div class="user-content">
             <div
               v-if="exchangeReferenceImages(exchange).length"
@@ -614,7 +616,8 @@ onUnmounted(() => {
         <div v-if="mode === 'image'" class="upload-row">
           <div v-for="(reference, index) in referenceAssets" :key="reference.key" class="upload-item">
             <div class="upload-preview">
-              <img :src="reference.preview" :alt="`参考图 ${index + 1}`" />
+              <img :src="reference.preview" :alt="`参考图 ${index + 1}`" tabindex="0" role="button"
+                @click.stop="previewImage = reference.preview" @keydown.enter.prevent="previewImage = reference.preview" />
               <span v-if="reference.uploading" class="upload-mask">上传中...</span>
               <button
                 type="button"
@@ -668,6 +671,9 @@ onUnmounted(() => {
               <img
                 :src="normalizeHttpUrl(reference.value)"
                 :alt="`URL 参考图 ${index + 1}`"
+                tabindex="0" role="button"
+                @click.stop="previewImage = normalizeHttpUrl(reference.value)"
+                @keydown.enter.prevent="previewImage = normalizeHttpUrl(reference.value)"
                 @error="reference.previewFailed = true"
               />
             </div>
@@ -739,6 +745,7 @@ onUnmounted(() => {
       </div>
     </section>
   </main>
+  <ImageLightbox :src="previewImage" alt="视频参考图预览" @close="previewImage = ''" />
 </template>
 
 <style scoped>
@@ -803,7 +810,6 @@ onUnmounted(() => {
   border: 1px solid var(--accent-border);
 }
 
-.user-avatar,
 .avatar {
   display: inline-flex;
   align-items: center;
@@ -811,15 +817,6 @@ onUnmounted(() => {
   flex-shrink: 0;
   border-radius: 50%;
   font-weight: 700;
-}
-
-.user-avatar {
-  width: 40px;
-  height: 40px;
-  color: var(--accent-hover);
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  font-size: 14px;
 }
 
 .video-feed {

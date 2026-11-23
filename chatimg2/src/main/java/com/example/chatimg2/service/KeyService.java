@@ -119,6 +119,12 @@ public class KeyService {
     @Transactional
     public void deleteKey(Integer id) {
         LockedBinding binding = lockKeyAndBoundUser(id);
+        if (binding.user() != null && isActive(binding.key())) {
+            // Keep consumed allowance alongside lifetime usage. Removing it creates
+            // an artificial debt that would swallow the next activation.
+            binding.user().setCreditCarryover(value(binding.user().getCreditCarryover())
+                    + Math.min(value(binding.key().getUsedCredits()), value(binding.key().getTotalCredits())));
+        }
         keyRepository.delete(binding.key());
         keyRepository.flush();
         if (binding.user() != null) {
@@ -133,6 +139,11 @@ public class KeyService {
 
     @Transactional
     public ActivationKey bindToUser(ActivationKey requestedKey, UserAccount requestedUser) {
+        return bindToUserWithCredits(requestedKey, requestedUser).key();
+    }
+
+    @Transactional
+    public BoundActivation bindToUserWithCredits(ActivationKey requestedKey, UserAccount requestedUser) {
         if (requestedKey == null || requestedKey.getId() == null
                 || requestedUser == null || requestedUser.getId() == null) {
             throw businessError("INVALID_BINDING", "密钥或用户信息无效");
@@ -140,14 +151,37 @@ public class KeyService {
 
         UserAccount user = lockUser(requestedUser.getId());
         ActivationKey key = lockKey(requestedKey.getId());
+        if (!isActive(key)) {
+            throw businessError("KEY_DISABLED", "密钥无效或已禁用");
+        }
         if (key.getUserId() != null && !key.getUserId().equals(user.getId())) {
             throw businessError("KEY_ALREADY_BOUND", "该密钥已绑定其他账号");
+        }
+        boolean alreadyBound = belongsTo(key, user);
+        if (!alreadyBound) {
+            List<ActivationKey> existingKeys = lockBoundKeys(user);
+            int existingAllowance = FREE_USER_CREDITS + value(user.getCreditCarryover())
+                    + existingKeys.stream().filter(this::isActive).mapToInt(item -> value(item.getTotalCredits())).sum();
+            // Legacy databases may have deleted old keys while retaining lifetime
+            // usage. Preserve that consumed allowance before adding a new grant.
+            int historicalAllowance = Math.max(value(user.getTotalCredits()), value(user.getUsedCredits()));
+            user.setCreditCarryover(value(user.getCreditCarryover())
+                    + Math.max(0, historicalAllowance - existingAllowance));
+            // A key previously used without an account contributes only its remainder.
+            user.setUsedCredits(value(user.getUsedCredits()) + Math.max(0, value(key.getUsedCredits())));
         }
         key.setUserId(user.getId());
         key.setUserEmail(normalizeEmail(user.getEmail()));
         keyRepository.save(key);
         recomputeUserCredits(user);
-        return key;
+        return new BoundActivation(key, new AccountCredits(user.getId(), user.getTotalCredits(),
+                user.getUsedCredits(), user.getRemainingCredits()));
+    }
+
+    public record AccountCredits(Integer userId, Integer totalCredits, Integer usedCredits, int remainingCredits) {
+    }
+
+    public record BoundActivation(ActivationKey key, AccountCredits accountCredits) {
     }
 
     @Transactional
@@ -213,13 +247,13 @@ public class KeyService {
                 .filter(this::isActive)
                 .mapToInt(key -> value(key.getTotalCredits()))
                 .sum();
-        lockedUser.setTotalCredits(FREE_USER_CREDITS + keyCredits);
+        lockedUser.setTotalCredits(FREE_USER_CREDITS + value(lockedUser.getCreditCarryover()) + keyCredits);
         userRepository.save(lockedUser);
         distributeUsage(lockedUser, keys);
     }
 
     private Optional<Integer> distributeUsage(UserAccount user, List<ActivationKey> keys) {
-        int remainingUsage = Math.max(0, value(user.getUsedCredits()) - FREE_USER_CREDITS);
+        int remainingUsage = Math.max(0, value(user.getUsedCredits()) - FREE_USER_CREDITS - value(user.getCreditCarryover()));
         Integer chargedKeyId = null;
         for (ActivationKey key : keys) {
             int nextUsed = isActive(key)
@@ -265,6 +299,7 @@ public class KeyService {
             }
             ordered.add(key);
         }
+        ordered.sort(java.util.Comparator.comparing(ActivationKey::getId));
         return ordered;
     }
 

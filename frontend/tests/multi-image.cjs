@@ -26,6 +26,11 @@ async function main() {
         const url = new URL(request.url())
         if (!url.pathname.startsWith('/api/')) return route.continue()
         let data = []
+        if (url.pathname === '/api/user/image-models') data = [
+          { id: 'gpt-image-2', name: 'GPT Image 2' },
+          { id: 'gpt-image-2.5-flare', name: 'Image 2.5 · Flare' },
+          { id: 'gpt-image-2.5-sunburst', name: 'Image 2.5 · Sunburst' }
+        ]
         if (url.pathname === '/api/auth/me') data = user
         if (url.pathname === '/api/chat/sync') {
           if (request.method() === 'POST') remote = request.postDataJSON()
@@ -55,6 +60,7 @@ async function main() {
       })
       const png = Buffer.from(dataUrl.split(',')[1], 'base64')
       await page.route('**/img/**', route => route.fulfill({ contentType: 'image/png', body: png }))
+      await page.route('**/api/images/results/**', route => route.fulfill({ contentType: 'image/png', body: png }))
       const files = ['first.png', 'second.png'].map(name => ({ name, mimeType: 'image/png', buffer: png }))
       const input = page.locator('.upload-row input[type=file]')
       await input.setInputFiles(files)

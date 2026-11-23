@@ -42,6 +42,9 @@ public class UserAccount {
     @Column(name = "used_credits", nullable = false)
     private Integer usedCredits;
 
+    @Column(name = "credit_carryover", nullable = false)
+    private Integer creditCarryover = 0;
+
     @Column(name = "created_at")
     private LocalDateTime createdAt;
 

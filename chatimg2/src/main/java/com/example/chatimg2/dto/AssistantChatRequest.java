@@ -8,4 +8,5 @@ public class AssistantChatRequest {
     private String clientMessageId;
     private String assistantMessageId;
     private String message;
+    private java.util.List<String> sourceImages;
 }

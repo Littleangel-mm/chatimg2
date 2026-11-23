@@ -6,6 +6,12 @@ import { useAuthStore } from './auth'
 import { resolveGenerationStatus } from '../utils/generation'
 import { dataUrlToFile } from '../utils/image'
 
+export const DEFAULT_IMAGE_MODEL = 'gpt-image-2'
+const IMAGE_MODEL_LABELS = {
+  'gpt-image-2': 'GPT Image 2',
+  'gpt-image-2.5-flare': 'Image 2.5 · Flare',
+  'gpt-image-2.5-sunburst': 'Image 2.5 · Sunburst'
+}
 const CACHE_KEY = 'userCache'
 const GENERATION_SUBMIT_ATTEMPTS = 3
 const GENERATION_RETRY_DELAY_MS = 800
@@ -42,6 +48,46 @@ export const useUserStore = defineStore('user', () => {
   const refreshing = ref(false)
   const syncingCredits = ref(false)
   const pendingGenerations = new Map()
+  const imageModels = ref([{ id: DEFAULT_IMAGE_MODEL, name: IMAGE_MODEL_LABELS[DEFAULT_IMAGE_MODEL] }])
+  const imageModelsLoading = ref(false)
+  const imageModelsError = ref('')
+  let imageModelsPromise = null
+  let sessionInitPromise = null
+  let creditSyncPromise = null
+
+  function fetchImageModels() {
+    if (imageModelsPromise) return imageModelsPromise
+    imageModelsLoading.value = true
+    imageModelsError.value = ''
+    imageModelsPromise = (async () => {
+      try {
+        const { data } = await api.get('/user/image-models')
+        const entries = data.data
+        if (data.code !== 200 || !Array.isArray(entries) || !entries.length ||
+            entries.some(item => !item || !Object.hasOwn(IMAGE_MODEL_LABELS, item.id) ||
+              typeof item.name !== 'string' || !item.name.trim()) ||
+            new Set(entries.map(item => item.id)).size !== entries.length ||
+            !entries.some(item => item.id === DEFAULT_IMAGE_MODEL)) {
+          throw new Error('模型列表返回无效')
+        }
+        imageModels.value = entries.map(item => ({ id: item.id, name: IMAGE_MODEL_LABELS[item.id] }))
+        return true
+      } catch {
+        imageModels.value = [{ id: DEFAULT_IMAGE_MODEL, name: IMAGE_MODEL_LABELS[DEFAULT_IMAGE_MODEL] }]
+        imageModelsError.value = '图片模型列表加载失败，暂仅支持 GPT Image 2，请重试'
+        return false
+      } finally {
+        imageModelsLoading.value = false
+        imageModelsPromise = null
+      }
+    })()
+    return imageModelsPromise
+  }
+
+  function isImageModelAvailable(model) {
+    return model === DEFAULT_IMAGE_MODEL || (!imageModelsLoading.value &&
+      !imageModelsError.value && imageModels.value.some(item => item.id === model))
+  }
 
   const remainingCredits = computed(() => {
     const authStore = useAuthStore()
@@ -104,15 +150,31 @@ export const useUserStore = defineStore('user', () => {
   }
 
   async function activate(code) {
+    if (activating.value) throw new Error('密钥正在激活，请稍候')
+    const authStore = useAuthStore()
+    const ownerToken = authStore.token
     const normalized = code.trim().toUpperCase()
     activating.value = true
     try {
       const { data } = await api.post('/user/activate', { keyCode: normalized })
       if (data.code !== 200) throw new Error(data.message)
+      if (ownerToken !== authStore.token) throw new Error('登录状态已变化，请重新激活密钥')
+      if (data.data?.keyCode && data.data.keyCode.trim().toUpperCase() !== normalized) {
+        throw new Error('返回的密钥与提交内容不一致，请重新激活')
+      }
+      if (authStore.isUser) {
+        // Account balance includes all bound keys; one key's balance is not the account balance.
+        if (!authStore.applyAccountCredits(data.data?.accountCredits)) {
+          // Compatibility with backend versions that only return the activated key.
+          const account = await authStore.fetchMe({ fresh: true })
+          if (ownerToken !== authStore.token || !account) throw new Error('登录状态已变化，请重新激活密钥')
+          if (!Number.isFinite(account.remainingCredits)) throw new Error('账号积分刷新失败，请重试')
+        }
+      }
       keyCode.value = normalized
       localStorage.setItem('keyCode', normalized)
       applyActivationData(data.data)
-      useConversationsStore().bindKeyCode(normalized)
+      useConversationsStore().bindKeyCode(useAuthStore().user?.email || normalized)
       return data.data
     } finally {
       activating.value = false
@@ -154,7 +216,6 @@ export const useUserStore = defineStore('user', () => {
         const ownerKey = authStore.user?.email || keyCode.value
         convStore.bindKeyCode(ownerKey)
         await convStore.loadRemote().catch(() => false)
-        convStore.importFromHistory(history.value, ownerKey)
         convStore.syncFromHistoryRecords(history.value)
       } catch {
         /* ignore */
@@ -162,24 +223,26 @@ export const useUserStore = defineStore('user', () => {
     }
   }
 
-  async function syncCreditsFromServer() {
+  function syncCreditsFromServer() {
+    if (creditSyncPromise) return creditSyncPromise
+    creditSyncPromise = refreshCredits().finally(() => { creditSyncPromise = null })
+    return creditSyncPromise
+  }
+
+  async function refreshCredits() {
     const authStore = useAuthStore()
-    if (authStore.isUser) {
-      if (keyCode.value) {
-        await activate(keyCode.value).catch(() => {})
-      }
-      await authStore.fetchMe().catch(() => {})
-      return true
-    }
-    if (!keyCode.value) return false
     syncingCredits.value = true
     try {
-      const { data } = await api.post('/user/activate', { keyCode: keyCode.value.trim().toUpperCase() })
+      if (authStore.isUser) return !!(await authStore.fetchMe())
+      if (!keyCode.value) return false
+      const expectedKey = keyCode.value
+      const { data } = await api.post('/user/activate', { keyCode: expectedKey.trim().toUpperCase() })
       if (data.code !== 200) throw new Error(data.message)
+      if (authStore.isUser || keyCode.value !== expectedKey || activating.value) return false
       applyActivationData(data.data)
       return true
     } catch (e) {
-      if (isInvalidKeyError(e)) {
+      if (!authStore.isUser && !activating.value && isInvalidKeyError(e)) {
         logout()
       }
       return false
@@ -191,9 +254,6 @@ export const useUserStore = defineStore('user', () => {
   async function refreshSession() {
     const authStore = useAuthStore()
     if (authStore.isUser) {
-      if (keyCode.value) {
-        await activate(keyCode.value)
-      }
       await authStore.fetchMe()
       await fetchHistory()
       return
@@ -215,27 +275,32 @@ export const useUserStore = defineStore('user', () => {
   }
 
   function initSession() {
+    if (sessionInitPromise) return sessionInitPromise
     const authStore = useAuthStore()
+    const ownerKey = authStore.user?.email || keyCode.value
+    if (ownerKey) useConversationsStore().bindKeyCode(ownerKey)
     if (authStore.isUser) {
-      syncCreditsFromServer()
+      sessionInitPromise = syncCreditsFromServer()
         .then(() => fetchHistory())
         .catch(() => fetchHistory().catch(() => {}))
-      return
+        .finally(() => { sessionInitPromise = null })
+      return sessionInitPromise
     }
-    if (!keyCode.value) return
-    hydrateFromCache()
-    try {
-      useConversationsStore().bindKeyCode(authStore.user?.email || keyCode.value)
-    } catch {
-      /* ignore */
-    }
-    syncCreditsFromServer()
-      .then(ok => {
-        if (ok) {
-          fetchHistory().catch(() => {})
-        }
-      })
-      .catch(() => {})
+    if (!keyCode.value) return Promise.resolve(false)
+    sessionInitPromise = (async () => {
+      hydrateFromCache()
+      try {
+        useConversationsStore().bindKeyCode(authStore.user?.email || keyCode.value)
+      } catch {
+        /* ignore */
+      }
+      const ok = await syncCreditsFromServer().catch(() => false)
+      if (ok) await fetchHistory().catch(() => {})
+      return ok
+    })().finally(() => {
+      sessionInitPromise = null
+    })
+    return sessionInitPromise
   }
 
   function generationRetryable(error) {
@@ -283,12 +348,13 @@ export const useUserStore = defineStore('user', () => {
     throw error
   }
 
-  async function generateWithRetry({ prompt, type, sourceImage, sourceImages, clientMessageId }) {
+  async function generateWithRetry({ prompt, type, sourceImage, sourceImages, clientMessageId, model = DEFAULT_IMAGE_MODEL }) {
+    if (!isImageModelAvailable(model)) throw new Error('所选图片模型不可用，请重新加载模型列表')
     const images = Array.isArray(sourceImages) ? sourceImages : (sourceImage ? [sourceImage] : [])
     if (type === 'img2img' && (images.length === 0 || images.length > 4)) {
       throw new Error('请选择 1 至 4 张参考图')
     }
-    const payload = { keyCode: keyCode.value, prompt, type, sourceImages: images, clientMessageId }
+    const payload = { keyCode: keyCode.value, prompt, type, model, sourceImages: images, clientMessageId }
     const headers = clientMessageId ? { 'X-Request-ID': clientMessageId } : undefined
     let record
     if (type === 'img2img' && images.length) {
@@ -298,6 +364,7 @@ export const useUserStore = defineStore('user', () => {
           const form = new FormData()
           form.append('prompt', prompt)
           form.append('type', type)
+          form.append('model', model)
           if (keyCode.value) form.append('keyCode', keyCode.value)
           if (clientMessageId) form.append('clientMessageId', clientMessageId)
           for (const sourceFile of sourceFiles) {
@@ -351,12 +418,12 @@ export const useUserStore = defineStore('user', () => {
     if (authStore.isUser && authStore.user) {
       const used = Number(authStore.user.usedCredits || 0) + cost
       const total = Number(authStore.user.totalCredits || 0)
-      authStore.user = {
-        ...authStore.user,
+      authStore.applyAccountCredits({
+        userId: authStore.user.id,
+        totalCredits: total,
         usedCredits: used,
         remainingCredits: Math.max(0, total - used)
-      }
-      localStorage.setItem('authUser', JSON.stringify(authStore.user))
+      })
       return
     }
     usedCredits.value += cost
@@ -382,6 +449,7 @@ export const useUserStore = defineStore('user', () => {
     keyCode, keyId, totalCredits, usedCredits, history,
     activating, generating, refreshing, syncingCredits,
     remainingCredits, isActivated, isBusy,
+    imageModels, imageModelsLoading, imageModelsError, fetchImageModels, isImageModelAvailable,
     activate, fetchHistory, refreshSession, initSession,
     syncCreditsFromServer, generate, logout, hydrateFromCache
   }

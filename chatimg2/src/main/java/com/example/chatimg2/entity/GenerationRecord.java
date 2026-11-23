@@ -58,6 +58,9 @@ public class GenerationRecord {
     @Column(name = "generation_type", length = 20)
     private String generationType = "text2img";
 
+    @Column(length = 80)
+    private String model;
+
     @Column(name = "source_image_path", length = 500)
     private String sourceImagePath;
 

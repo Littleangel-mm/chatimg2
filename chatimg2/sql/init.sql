@@ -1,4 +1,4 @@
-﻿-- ChatImg2 database init script
+-- ChatImg2 database init script
 -- Database: chatimg2 (PostgreSQL)
 
 CREATE TABLE IF NOT EXISTS admins (
@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS generation_records (
     image_url VARCHAR(500),
     local_path VARCHAR(500),
     generation_type VARCHAR(20) DEFAULT 'text2img',
+    model VARCHAR(80),
     source_image_path VARCHAR(500),
     source_image_paths TEXT,
     credits_cost INTEGER NOT NULL DEFAULT 20,

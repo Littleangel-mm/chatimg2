@@ -24,12 +24,16 @@ onMounted(() => {
     <div class="sidebar-wrap" :class="{ open: mobileSidebar || convStore.sidebarOpen }">
       <ChatSidebar @close-mobile="mobileSidebar = false" />
     </div>
+    <div v-if="convStore.lastError" class="store-error" role="alert">{{ convStore.lastError }}<button type="button" @click="convStore.lastError = ''">关闭</button></div>
     <VideoMain @open-sidebar="mobileSidebar = true" />
     <KeyModal />
   </div>
 </template>
 
 <style scoped>
+.store-error { position: fixed; top: 16px; left: 50%; transform: translateX(-50%); z-index: 300; display: flex; gap: 12px; align-items: center; max-width: min(90vw, 640px); padding: 10px 14px; border: 1px solid #e8a2a2; border-radius: 8px; background: #fff3f3; color: #a33; box-shadow: 0 4px 16px rgba(0,0,0,.12); }
+.store-error button { border: 0; background: transparent; color: inherit; cursor: pointer; }
+
 .video-layout {
   display: flex;
   height: 100vh;

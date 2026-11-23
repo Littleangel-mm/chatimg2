@@ -1,6 +1,7 @@
 <script setup>
 import { onUnmounted, ref, useAttrs, watch } from 'vue'
 import api from '../../api'
+import ImageLightbox from '../ImageLightbox.vue'
 
 defineOptions({ inheritAttrs: false })
 
@@ -21,6 +22,7 @@ const props = defineProps({
 
 const attrs = useAttrs()
 const displayUrl = ref('')
+const previewImage = ref('')
 let objectUrl = ''
 let loadVersion = 0
 
@@ -57,6 +59,7 @@ function directUrl(value) {
 
 async function loadImage() {
   const version = ++loadVersion
+  previewImage.value = ''
   releaseObjectUrl()
   displayUrl.value = ''
 
@@ -93,5 +96,10 @@ onUnmounted(() => {
     :src="displayUrl || undefined"
     :alt="alt"
     referrerpolicy="no-referrer"
+    tabindex="0" role="button"
+    style="cursor: zoom-in"
+    @click.stop="previewImage = displayUrl"
+    @keydown.enter.prevent="previewImage = displayUrl"
   />
+  <ImageLightbox :src="previewImage" :alt="alt" @close="previewImage = ''" />
 </template>

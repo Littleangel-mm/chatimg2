@@ -3,9 +3,11 @@ import { ref, watch, nextTick, onMounted, onActivated, computed } from 'vue'
 import { useConversationsStore } from '../../stores/conversations'
 import { useUserStore } from '../../stores/user'
 import { useAuthStore } from '../../stores/auth'
-import api, { getImageUrl } from '../../api'
+import api, { getImageUrl, normalizeImageUrl } from '../../api'
 import { compressImage } from '../../utils/image'
 import ChatMessage from './ChatMessage.vue'
+import ImageLightbox from '../ImageLightbox.vue'
+import AccountMenu from '../AccountMenu.vue'
 
 const convStore = useConversationsStore()
 const userStore = useUserStore()
@@ -14,6 +16,7 @@ const authStore = useAuthStore()
 const prompt = ref('')
 const model = ref('gpt-image-2')
 const sourcePreviews = ref([])
+const previewImage = ref('')
 const sourceBase64s = ref([])
 const error = ref('')
 const uploading = ref(false)
@@ -21,35 +24,12 @@ const assistantSending = ref(false)
 const messagesEl = ref(null)
 const promptEl = ref(null)
 
-const models = [
-  { id: 'gpt-image-2', name: 'GPT Image 2' },
-  { id: 'gpt-image-1', name: 'GPT Image' },
-  { id: 'dall-e-2', name: 'DALL-E 2' },
-  { id: 'dall-e-3', name: 'DALL-E 3' }
-]
-
-const availableModels = computed(() => {
-  return models.filter(item => item.id === 'gpt-image-2')
-})
+const availableModels = computed(() => userStore.imageModels)
 
 const conversation = () => convStore.activeConversation
 
-const avatarText = computed(() => {
-  const source = authStore.user?.email || authStore.user?.username || userStore.keyCode || 'U'
-  return source.trim().charAt(0).toUpperCase() || 'U'
-})
-
-const showAccountMenu = ref(false)
 const showContactMenu = ref(false)
 const adminContactImage = '/img/admin/wechat--admin.jpg'
-
-const accountInfo = computed(() => ({
-  email: authStore.user?.email || '未登录',
-  name: authStore.user?.username || authStore.user?.email?.split('@')[0] || '未设置',
-  role: authStore.user?.role === 'ADMIN' ? '管理员' : authStore.user?.role === 'USER' ? '用户' : '未登录',
-  credits: authStore.user?.remainingCredits ?? userStore.remainingCredits,
-  keyCode: authStore.isAdmin ? '管理员不绑定密钥' : userStore.keyCode || '未激活'
-}))
 
 const currentType = computed(() => conversation()?.type || 'text2img')
 const isPromptAssistant = computed(() => currentType.value === 'prompt_assistant')
@@ -73,9 +53,8 @@ watch(
   () => {
     prompt.value = ''
     error.value = ''
-    if (conversation()?.type !== 'img2img') {
-      clearSource()
-    }
+    clearSource()
+    previewImage.value = ''
     nextTick(() => {
       scrollToBottom()
       resizePrompt()
@@ -85,14 +64,9 @@ watch(
 
 watch(prompt, () => nextTick(resizePrompt))
 
-watch(
-  () => conversation()?.type,
-  () => {
-    if (!availableModels.value.some(item => item.id === model.value)) {
-      model.value = availableModels.value[0]?.id || 'gpt-image-2'
-    }
-  }
-)
+watch(availableModels, () => {
+  if (!availableModels.value.some(item => item.id === model.value)) model.value = 'gpt-image-2'
+})
 
 function resizePrompt() {
   const el = promptEl.value
@@ -134,15 +108,15 @@ async function applySourceFile(file, fallbackType = '') {
     return
   }
   const normalized = normalizeClipboardImage(file, fallbackType || 'image/png')
-  if (!normalized || !normalized.type.startsWith('image/')) {
-    error.value = '\u8bf7\u4e0a\u4f20\u56fe\u7247\u6587\u4ef6'
+  if (!normalized || !['image/jpeg', 'image/png', 'image/webp'].includes(normalized.type)) {
+    error.value = '仅支持 JPEG、PNG、WebP 图片'
     return
   }
   error.value = ''
   try {
     const owner = convStore.activeId
     const compressed = await compressImage(normalized)
-    if (owner !== convStore.activeId || currentType.value !== 'img2img') return
+    if (owner !== convStore.activeId || !['img2img', 'prompt_assistant'].includes(currentType.value)) return
     if (sourceBase64s.value.length >= 4) return
     sourcePreviews.value.push(compressed)
     sourceBase64s.value.push(compressed)
@@ -183,9 +157,9 @@ async function onPaste(e) {
 
   e.preventDefault()
   if (!conversation()) {
-    convStore.createConversation('img2img')
-  } else if (conversation()?.type !== 'img2img') {
-    convStore.setConversationType(conversation().id, 'img2img')
+    await convStore.createConversation('img2img')
+  } else if (!['img2img', 'prompt_assistant'].includes(conversation()?.type)) {
+    await convStore.setConversationType(conversation().id, 'img2img')
   }
   await applySourceFiles(files)
   nextTick(() => {
@@ -202,14 +176,16 @@ function clearSource() {
   sourceBase64s.value = []
 }
 
-function switchChatType(type) {
+async function switchChatType(type) {
   const draft = prompt.value
   let conv = conversation()
   if (!conv) {
-    conv = convStore.createConversation(type)
+    conv = await convStore.createConversation(type)
   } else {
     if (conv.type === type) return
-    conv = convStore.setConversationType(conv.id, type) || conv
+    const updated = await convStore.setConversationType(conv.id, type)
+    if (!updated) { error.value = '切换对话类型失败，请重试'; return }
+    conv = updated
   }
   error.value = ''
   if (type === 'text2img') {
@@ -268,14 +244,8 @@ function openKeyModal() {
   window.dispatchEvent(new CustomEvent('open-key-modal'))
 }
 
-function toggleAccountMenu() {
-  showAccountMenu.value = !showAccountMenu.value
-  if (showAccountMenu.value) showContactMenu.value = false
-}
-
 function toggleContactMenu() {
   showContactMenu.value = !showContactMenu.value
-  if (showContactMenu.value) showAccountMenu.value = false
 }
 
 async function requestAssistantReply(conv, userMessage, assistantMessage) {
@@ -283,12 +253,22 @@ async function requestAssistantReply(conv, userMessage, assistantMessage) {
   error.value = ''
   scrollToBottom()
   try {
+    // Snapshot attachments before sync can replace reactive messages with server copies.
+    const images = userMessage.sourceImages?.length ? [...userMessage.sourceImages]
+      : (userMessage.sourceImage ? [userMessage.sourceImage] : [])
+    const sourceImages = await Promise.all(images.map(async image => {
+      if (image.startsWith('data:')) return image
+      const response = await fetch(normalizeImageUrl(image), { credentials: 'include' })
+      if (!response.ok) throw new Error('参考图读取失败，请重试')
+      return blobToDataUrl(await response.blob())
+    }))
     await convStore.syncRemote().catch(() => false)
     const { data } = await api.post('/chat/assistant/messages', {
       conversationId: conv.id,
       clientMessageId: userMessage.id,
       assistantMessageId: assistantMessage.id,
-      message: userMessage.content
+      message: userMessage.content,
+      sourceImages
     }, { timeout: 150000 })
     if (data.code !== 200) throw new Error(data.message || '提示词助手请求失败')
     if (!data.data?.reply?.trim()) throw new Error('助手没有返回有效回复，请重试')
@@ -332,17 +312,31 @@ async function send() {
     return
   }
 
-  const text = prompt.value.trim()
+  const text = prompt.value.trim() || (isPromptAssistant.value && sourceBase64s.value.length
+    ? '请分析这些参考图片。' : '')
   if (!text) {
     error.value = '\u8bf7\u8f93\u5165\u63cf\u8ff0'
     return
   }
 
-  const conv = convStore.ensureActive(currentType.value || 'text2img')
+  const submittedModel = model.value
+  if (!isPromptAssistant.value && !userStore.isImageModelAvailable(submittedModel)) {
+    error.value = '所选图片模型不可用，请重新加载模型列表'
+    return
+  }
+  const conv = await convStore.ensureActive(currentType.value || 'text2img')
+  if (!conv) {
+    error.value = '新建对话失败，请重试'
+    return
+  }
   if (conv.type === 'prompt_assistant') {
     error.value = ''
-    const exchange = convStore.addExchange(conv.id, { prompt: text, type: 'prompt_assistant' })
+    const images = [...sourceBase64s.value]
+    const exchange = convStore.addExchange(conv.id, {
+      prompt: text, type: 'prompt_assistant', sourceImage: images[0] || null, sourceImages: images
+    })
     prompt.value = ''
+    clearSource()
     await requestAssistantReply(conv, exchange.userMsg, exchange.assistantMsg)
     return
   }
@@ -369,6 +363,7 @@ async function send() {
     await convStore.syncRemote().catch(() => false)
     const record = await userStore.generate({
       prompt: text,
+      model: submittedModel,
       type: isImg2img ? 'img2img' : 'text2img',
        sourceImages: submittedSourceImages,
       clientMessageId: exchange?.assistantMsg?.id
@@ -395,14 +390,16 @@ function onKeydown(e) {
   }
 }
 
-function applyPendingPrompt() {
+async function applyPendingPrompt() {
   const text = convStore.consumePendingPrompt()
   if (!text) return
   let conv = conversation()
   if (!conv) {
-    conv = convStore.createConversation('text2img')
+    conv = await convStore.createConversation('text2img')
   } else if (conv.type !== 'text2img') {
-    conv = convStore.setConversationType(conv.id, 'text2img') || conv
+    const updated = await convStore.setConversationType(conv.id, 'text2img')
+    if (!updated) { error.value = '切换对话类型失败，请重试'; return }
+    conv = updated
   }
   error.value = ''
   prompt.value = text
@@ -414,12 +411,16 @@ function applyPendingPrompt() {
 }
 
 onMounted(() => {
+  userStore.fetchImageModels()
   applyPendingPrompt()
   if (userStore.isActivated) {
     userStore.fetchHistory().catch(() => {})
   }
 })
-onActivated(applyPendingPrompt)
+onActivated(() => {
+  applyPendingPrompt()
+  if (userStore.imageModelsError) userStore.fetchImageModels()
+})
 </script>
 
 <template>
@@ -442,38 +443,7 @@ onActivated(applyPendingPrompt)
         <button class="notice-btn" title="联系客服" aria-label="联系客服" @click.stop="toggleContactMenu">
           联系客服
         </button>
-        <button class="user-avatar" :title="authStore.user?.email || '账号信息'" aria-label="账号信息" @click.stop="toggleAccountMenu">
-          {{ avatarText }}
-        </button>
-        <Transition name="fade">
-          <div v-if="showAccountMenu" class="account-popover" @click.stop>
-            <div class="account-top">
-              <div class="account-avatar">{{ avatarText }}</div>
-              <div class="account-meta">
-                <strong>{{ accountInfo.name }}</strong>
-                <span>{{ accountInfo.role }}</span>
-              </div>
-            </div>
-            <dl class="account-list">
-              <div>
-                <dt>邮箱</dt>
-                <dd>{{ accountInfo.email }}</dd>
-              </div>
-              <div>
-                <dt>身份</dt>
-                <dd>{{ accountInfo.role }}</dd>
-              </div>
-              <div>
-                <dt>积分</dt>
-                <dd>{{ accountInfo.credits }}</dd>
-              </div>
-              <div>
-                <dt>密钥</dt>
-                <dd>{{ accountInfo.keyCode }}</dd>
-              </div>
-            </dl>
-          </div>
-        </Transition>
+        <AccountMenu @open="showContactMenu = false" />
       </div>
     </header>
     <Transition name="fade">
@@ -513,6 +483,8 @@ onActivated(applyPendingPrompt)
       />
     </div>
 
+    <ImageLightbox :src="previewImage" alt="参考图预览" @close="previewImage = ''" />
+
     <div v-if="conversation()" class="input-area">
       <div class="input-card">
         <div class="mode-switch" role="tablist" aria-label="生成模式">
@@ -538,12 +510,13 @@ onActivated(applyPendingPrompt)
             提示词助手
           </button>
         </div>
-        <div v-if="conversation().type === 'img2img'" class="upload-row">
+        <div v-if="currentType === 'img2img' || isPromptAssistant" class="upload-row">
           <div v-if="uploading" class="upload-chip loading">&#x538B;&#x7F29;&#x4E2D;...</div>
           <div v-for="(preview, index) in sourcePreviews" :key="index" class="upload-chip">
-            <img :src="preview" :alt="'参考图 ' + (index + 1)" />
+            <img :src="preview" :alt="'参考图 ' + (index + 1)" tabindex="0" role="button"
+              @click.stop="previewImage = preview" @keydown.enter.prevent="previewImage = preview" />
             <button class="clear" :disabled="uploading" :title="'移除参考图 ' + (index + 1)"
-              :aria-label="'移除参考图 ' + (index + 1)" @click="removeSource(index)">&times;</button>
+              :aria-label="'移除参考图 ' + (index + 1)" @click.stop="removeSource(index)">&times;</button>
           </div>
           <label v-if="sourcePreviews.length < 4 && !uploading" class="upload-chip add">
             <input type="file" accept="image/png,image/jpeg,image/webp" multiple hidden @change="onFileChange" />
@@ -559,19 +532,19 @@ onActivated(applyPendingPrompt)
             :placeholder="conversation().type === 'img2img'
               ? '描述如何使用这些参考图...'
               : conversation().type === 'prompt_assistant'
-                ? '继续描述你想优化的内容...'
+                ? '描述想优化的内容，也可上传或粘贴参考图...'
                 : '\u63cf\u8ff0\u4f60\u60f3\u751f\u6210\u7684\u753b\u9762...'"
             rows="1"
             @keydown="onKeydown"
             @paste="onPaste"
             @input="resizePrompt"
           />
-          <select v-if="!isPromptAssistant" v-model="model" class="model-select" title="&#x6A21;&#x578B;">
+          <select v-if="!isPromptAssistant" v-model="model" :disabled="userStore.imageModelsLoading" class="model-select" title="&#x6A21;&#x578B;">
             <option v-for="m in availableModels" :key="m.id" :value="m.id">{{ m.name }}</option>
           </select>
           <button
             class="send-btn"
-            :disabled="userStore.generating || uploading || assistantSending || !prompt.trim()"
+            :disabled="userStore.generating || uploading || assistantSending || (!prompt.trim() && !(isPromptAssistant && sourcePreviews.length))"
             @click="send"
           >
             <span v-if="userStore.generating || assistantSending">发送中...</span>
@@ -579,6 +552,11 @@ onActivated(applyPendingPrompt)
           </button>
         </div>
 
+        <p v-if="!isPromptAssistant && userStore.imageModelsLoading" class="hint">正在加载图片模型...</p>
+        <p v-if="!isPromptAssistant && userStore.imageModelsError" class="error" role="alert">
+          {{ userStore.imageModelsError }}
+          <button type="button" :disabled="userStore.imageModelsLoading" @click="userStore.fetchImageModels()">重试加载模型</button>
+        </p>
         <p v-if="error" class="error">{{ error }}</p>
         <p class="hint">Enter 发送 · Shift+Enter 换行 · {{ isPromptAssistant ? 'AI 提示词对话' : '每次 20 积分' }}</p>
       </div>
@@ -639,28 +617,6 @@ onActivated(applyPendingPrompt)
   color: var(--gold);
   flex-shrink: 0;
 }
-
-.user-avatar {
-  width: 40px;
-  height: 40px;
-  border-radius: 50%;
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  color: var(--accent-hover);
-  font-size: 14px;
-  font-weight: 700;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  box-shadow: var(--shadow-sm);
-}
-
-.user-avatar:hover {
-  background: var(--accent);
-  color: #fff;
-}
-
 
 .avatar-wrap {
   position: relative;
@@ -731,79 +687,6 @@ onActivated(applyPendingPrompt)
   border-radius: 12px;
   border: 1px solid var(--border);
   background: #fff;
-}
-
-.account-popover {
-  position: absolute;
-  top: calc(100% + 10px);
-  right: 0;
-  z-index: 20;
-  min-width: 260px;
-  padding: 16px;
-  border-radius: 16px;
-  background: rgba(255, 249, 247, 0.98);
-  border: 1px solid var(--border);
-  box-shadow: var(--shadow-lg);
-}
-
-.account-top {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 14px;
-}
-
-.account-avatar {
-  width: 44px;
-  height: 44px;
-  border-radius: 50%;
-  background: var(--accent-soft);
-  color: var(--accent-hover);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-weight: 700;
-  flex-shrink: 0;
-}
-
-.account-meta {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.account-meta strong {
-  font-size: 15px;
-  color: var(--text-strong);
-}
-
-.account-meta span {
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
-.account-list {
-  display: grid;
-  gap: 10px;
-}
-
-.account-list div {
-  display: grid;
-  gap: 2px;
-}
-
-.account-list dt {
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
-.account-list dd {
-  font-size: 13px;
-  color: var(--text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .welcome {
@@ -944,6 +827,7 @@ onActivated(applyPendingPrompt)
 }
 
 .upload-chip img {
+  cursor: zoom-in;
   width: 100%;
   height: 100%;
   object-fit: cover;
@@ -996,7 +880,7 @@ onActivated(applyPendingPrompt)
   color: var(--text-muted);
   font-size: 12px;
   outline: none;
-  max-width: 120px;
+  max-width: min(200px, 48vw);
 }
 
 .send-btn {

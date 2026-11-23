@@ -50,18 +50,18 @@ const items = computed(() => {
     .map(conv => ({ ...conv, preview: previewText(conv) }))
 })
 
-function newChat() {
+async function newChat() {
   if (route.name === 'home') {
-    convStore.createConversation('text2img')
+    await convStore.createConversation('text2img')
   } else {
-    convStore.activateGenerationArea('image')
+    await convStore.activateGenerationArea('image')
   }
   router.push('/')
   emit('close-mobile')
 }
 
-function newAssistant() {
-  convStore.createConversation('prompt_assistant')
+async function newAssistant() {
+  await convStore.createConversation('prompt_assistant')
   router.push('/')
   emit('close-mobile')
 }
@@ -80,11 +80,11 @@ function openInspiration() {
   emit('close-mobile')
 }
 
-function openVideo() {
+async function openVideo() {
   if (route.name === 'video') {
-    convStore.createConversation('text2video')
+    await convStore.createConversation('text2video')
   } else {
-    convStore.activateGenerationArea('video')
+    await convStore.activateGenerationArea('video')
   }
   router.push('/video')
   emit('close-mobile')
@@ -98,16 +98,21 @@ function select(id) {
   emit('close-mobile')
 }
 
-function rename(id, title) {
-  convStore.renameConversation(id, title)
+async function rename(id, title) {
+  await convStore.renameConversation(id, title)
 }
 
-function remove(id) {
-  convStore.deleteConversation(id)
+async function remove(id) {
+  await convStore.deleteConversation(id)
 }
 
 function openKeyModal() {
   window.dispatchEvent(new CustomEvent('open-key-modal'))
+  emit('close-mobile')
+}
+
+function openConsole() {
+  router.push({ name: 'admin-login' })
   emit('close-mobile')
 }
 
@@ -161,6 +166,7 @@ async function logout() {
         {{ userStore.remainingCredits }} 积分
       </div>
       <button v-if="authStore.isLoggedIn || userStore.isActivated" class="key-link" @click="openKeyModal">切换密钥</button>
+      <button v-if="authStore.isLoggedIn || userStore.isActivated" class="console-link" @click="openConsole">控制台</button>
       <button v-if="authStore.isLoggedIn || userStore.isActivated" class="logout-link" @click="logout">退出登录</button>
     </div>
   </aside>
@@ -401,6 +407,7 @@ async function logout() {
 }
 
 .key-link,
+.console-link,
 .logout-link {
   font-size: 13px;
   color: var(--text-muted);
@@ -410,6 +417,7 @@ async function logout() {
 }
 
 .key-link:hover,
+.console-link:hover,
 .logout-link:hover {
   color: var(--text);
 }

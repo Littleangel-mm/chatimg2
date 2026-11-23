@@ -31,6 +31,7 @@ public class ImageGenerationService {
     private final GenerationRecordViewService recordViewService;
     private final ImageStorageConfig storageConfig;
     private final AuthService authService;
+    private final ImageModelCatalog imageModelCatalog;
 
     private static final int MAX_SOURCE_IMAGE_BYTES = 20 * 1024 * 1024;
     private static final int MAX_SOURCE_IMAGE_BASE64_CHARS = 28 * 1024 * 1024;
@@ -38,11 +39,21 @@ public class ImageGenerationService {
 
     public GenerationRecord submitGeneration(String keyCode, String prompt, String type,
                                              String sourceImageBase64, String clientMessageId) {
-        return submitGeneration(keyCode, prompt, type, sourceImageBase64 == null ? List.of() : List.of(sourceImageBase64), clientMessageId);
+        return submitGeneration(keyCode, prompt, type, sourceImageBase64, clientMessageId, null);
+    }
+
+    public GenerationRecord submitGeneration(String keyCode, String prompt, String type,
+                                             String sourceImageBase64, String clientMessageId, String model) {
+        return submitGeneration(keyCode, prompt, type, sourceImageBase64 == null ? List.of() : List.of(sourceImageBase64), clientMessageId, model);
     }
 
     public GenerationRecord submitGeneration(String keyCode, String prompt, String type,
                                              List<String> sourceImagesBase64, String clientMessageId) {
+        return submitGeneration(keyCode, prompt, type, sourceImagesBase64, clientMessageId, null);
+    }
+
+    public GenerationRecord submitGeneration(String keyCode, String prompt, String type,
+                                             List<String> sourceImagesBase64, String clientMessageId, String model) {
         String normalizedPrompt = validatePrompt(prompt);
         ActivationKey key = keyService.activate(keyCode)
                 .orElseThrow(() -> new BusinessException("KEY_INVALID", "密钥无效或已禁用"));
@@ -53,18 +64,29 @@ public class ImageGenerationService {
         }
 
         String generationType = resolveGenerationType(type);
+        String selectedModel = imageModelCatalog.resolve(model, generationType);
         List<String> sourcePaths = saveSourcesIfNeeded(generationType, sourceImagesBase64, null);
 
-        return submitForKey(key, normalizedPrompt, generationType, sourcePaths, clientMessageId);
+        return submitForKey(key, normalizedPrompt, generationType, sourcePaths, clientMessageId, selectedModel);
     }
 
     public GenerationRecord submitGenerationUpload(String keyCode, String prompt, String type,
                                                    byte[] sourceImageBytes, String clientMessageId) {
-        return submitGenerationUploadMultiple(keyCode, prompt, type, java.util.Collections.singletonList(sourceImageBytes), clientMessageId);
+        return submitGenerationUpload(keyCode, prompt, type, sourceImageBytes, clientMessageId, null);
+    }
+
+    public GenerationRecord submitGenerationUpload(String keyCode, String prompt, String type,
+                                                   byte[] sourceImageBytes, String clientMessageId, String model) {
+        return submitGenerationUploadMultiple(keyCode, prompt, type, java.util.Collections.singletonList(sourceImageBytes), clientMessageId, model);
     }
 
     public GenerationRecord submitGenerationUploadMultiple(String keyCode, String prompt, String type,
                                                           List<byte[]> sourceImageBytes, String clientMessageId) {
+        return submitGenerationUploadMultiple(keyCode, prompt, type, sourceImageBytes, clientMessageId, null);
+    }
+
+    public GenerationRecord submitGenerationUploadMultiple(String keyCode, String prompt, String type,
+                                                          List<byte[]> sourceImageBytes, String clientMessageId, String model) {
         String normalizedPrompt = validatePrompt(prompt);
         ActivationKey key = keyService.activate(keyCode)
                 .orElseThrow(() -> new BusinessException("KEY_INVALID", "密钥无效或已禁用"));
@@ -75,18 +97,19 @@ public class ImageGenerationService {
         }
 
         String generationType = resolveGenerationType(type);
+        String selectedModel = imageModelCatalog.resolve(model, generationType);
         List<String> sourcePaths = saveUploadedSourcesIfNeeded(generationType, sourceImageBytes, null);
-        return submitForKey(key, normalizedPrompt, generationType, sourcePaths, clientMessageId);
+        return submitForKey(key, normalizedPrompt, generationType, sourcePaths, clientMessageId, selectedModel);
     }
 
     private GenerationRecord submitForKey(ActivationKey key, String normalizedPrompt, String generationType,
-                                          List<String> sourcePaths, String clientMessageId) {
+                                          List<String> sourcePaths, String clientMessageId, String model) {
         String sourceImagePath = sourcePaths.isEmpty() ? null : sourcePaths.get(0);
 
         GenerationRecordService.PendingRecord pending;
         try {
             pending = recordService.createPendingRecord(
-                    key.getId(), normalizedPrompt, generationType, sourceImagePath, clientMessageId, sourcePaths);
+                    key.getId(), normalizedPrompt, generationType, sourceImagePath, clientMessageId, sourcePaths, model);
         } catch (RuntimeException e) {
             sourcePaths.forEach(path -> deleteUnusedSourceImage(path, null));
             throw e;
@@ -102,11 +125,21 @@ public class ImageGenerationService {
 
     public GenerationRecord submitGenerationForUser(UserAccount user, String prompt, String type,
                                                     String sourceImageBase64, String clientMessageId) {
-        return submitGenerationForUser(user, prompt, type, sourceImageBase64 == null ? List.of() : List.of(sourceImageBase64), clientMessageId);
+        return submitGenerationForUser(user, prompt, type, sourceImageBase64, clientMessageId, null);
+    }
+
+    public GenerationRecord submitGenerationForUser(UserAccount user, String prompt, String type,
+                                                    String sourceImageBase64, String clientMessageId, String model) {
+        return submitGenerationForUser(user, prompt, type, sourceImageBase64 == null ? List.of() : List.of(sourceImageBase64), clientMessageId, model);
     }
 
     public GenerationRecord submitGenerationForUser(UserAccount user, String prompt, String type,
                                                     List<String> sourceImagesBase64, String clientMessageId) {
+        return submitGenerationForUser(user, prompt, type, sourceImagesBase64, clientMessageId, null);
+    }
+
+    public GenerationRecord submitGenerationForUser(UserAccount user, String prompt, String type,
+                                                    List<String> sourceImagesBase64, String clientMessageId, String model) {
         String normalizedPrompt = validatePrompt(prompt);
         GenerationRecord existing = findExistingClientRecord(null, user.getId(), clientMessageId);
         if (existing != null) {
@@ -115,18 +148,29 @@ public class ImageGenerationService {
 
         String ownerFolder = authService.safeEmailFolder(user.getEmail());
         String generationType = resolveGenerationType(type);
+        String selectedModel = imageModelCatalog.resolve(model, generationType);
         List<String> sourcePaths = saveSourcesIfNeeded(generationType, sourceImagesBase64, ownerFolder);
 
-        return submitForUser(user, normalizedPrompt, generationType, sourcePaths, ownerFolder, clientMessageId);
+        return submitForUser(user, normalizedPrompt, generationType, sourcePaths, ownerFolder, clientMessageId, selectedModel);
     }
 
     public GenerationRecord submitGenerationForUserUpload(UserAccount user, String prompt, String type,
                                                           byte[] sourceImageBytes, String clientMessageId) {
-        return submitGenerationForUserUploadMultiple(user, prompt, type, java.util.Collections.singletonList(sourceImageBytes), clientMessageId);
+        return submitGenerationForUserUpload(user, prompt, type, sourceImageBytes, clientMessageId, null);
+    }
+
+    public GenerationRecord submitGenerationForUserUpload(UserAccount user, String prompt, String type,
+                                                          byte[] sourceImageBytes, String clientMessageId, String model) {
+        return submitGenerationForUserUploadMultiple(user, prompt, type, java.util.Collections.singletonList(sourceImageBytes), clientMessageId, model);
     }
 
     public GenerationRecord submitGenerationForUserUploadMultiple(UserAccount user, String prompt, String type,
                                                                  List<byte[]> sourceImageBytes, String clientMessageId) {
+        return submitGenerationForUserUploadMultiple(user, prompt, type, sourceImageBytes, clientMessageId, null);
+    }
+
+    public GenerationRecord submitGenerationForUserUploadMultiple(UserAccount user, String prompt, String type,
+                                                                 List<byte[]> sourceImageBytes, String clientMessageId, String model) {
         String normalizedPrompt = validatePrompt(prompt);
         GenerationRecord existing = findExistingClientRecord(null, user.getId(), clientMessageId);
         if (existing != null) {
@@ -135,18 +179,19 @@ public class ImageGenerationService {
 
         String ownerFolder = authService.safeEmailFolder(user.getEmail());
         String generationType = resolveGenerationType(type);
+        String selectedModel = imageModelCatalog.resolve(model, generationType);
         List<String> sourcePaths = saveUploadedSourcesIfNeeded(generationType, sourceImageBytes, ownerFolder);
-        return submitForUser(user, normalizedPrompt, generationType, sourcePaths, ownerFolder, clientMessageId);
+        return submitForUser(user, normalizedPrompt, generationType, sourcePaths, ownerFolder, clientMessageId, selectedModel);
     }
 
     private GenerationRecord submitForUser(UserAccount user, String normalizedPrompt, String generationType,
-                                           List<String> sourcePaths, String ownerFolder, String clientMessageId) {
+                                           List<String> sourcePaths, String ownerFolder, String clientMessageId, String model) {
         String sourceImagePath = sourcePaths.isEmpty() ? null : sourcePaths.get(0);
 
         GenerationRecordService.PendingRecord pending;
         try {
             pending = recordService.createPendingRecordForUser(
-                    user, normalizedPrompt, generationType, sourceImagePath, clientMessageId, sourcePaths);
+                    user, normalizedPrompt, generationType, sourceImagePath, clientMessageId, sourcePaths, model);
         } catch (RuntimeException e) {
             sourcePaths.forEach(path -> deleteUnusedSourceImage(path, null));
             throw e;
@@ -363,7 +408,7 @@ public class ImageGenerationService {
         try {
             asyncGenerationExecutor.runGeneration(
                     record.getId(), record.getTaskCode(), keyId, userId,
-                    prompt, generationType, sourceImagePath, ownerFolder);
+                    prompt, generationType, sourceImagePath, ownerFolder, record.getModel());
         } catch (TaskRejectedException e) {
             log.error("Generation queue rejected task: recordId={}, taskCode={}",
                     record.getId(), record.getTaskCode(), e);

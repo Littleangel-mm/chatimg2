@@ -31,6 +31,7 @@ public final class DatabaseMigration {
             stmt.execute("ALTER TABLE generation_records ADD COLUMN IF NOT EXISTS user_email VARCHAR(120)");
             stmt.execute("ALTER TABLE generation_records ADD COLUMN IF NOT EXISTS client_message_id VARCHAR(120)");
             stmt.execute("ALTER TABLE generation_records ADD COLUMN IF NOT EXISTS remote_image_url TEXT");
+            stmt.execute("ALTER TABLE generation_records ADD COLUMN IF NOT EXISTS model VARCHAR(80)");
             stmt.execute("UPDATE generation_records SET status = 'completed' WHERE image_url IS NOT NULL AND (status IS NULL OR status = 'processing')");
             stmt.execute("UPDATE generation_records SET status = 'processing' WHERE image_url IS NULL AND (status IS NULL OR status = '')");
             stmt.execute("ALTER TABLE generation_records ADD COLUMN IF NOT EXISTS task_code VARCHAR(32)");
@@ -86,6 +87,8 @@ public final class DatabaseMigration {
                     "last_login_at TIMESTAMP" +
                     ")");
             stmt.execute("CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)");
+            stmt.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_path VARCHAR(500)");
+            stmt.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS credit_carryover INTEGER NOT NULL DEFAULT 0");
 
             stmt.execute("CREATE TABLE IF NOT EXISTS auth_sessions (" +
                     "id SERIAL PRIMARY KEY, " +

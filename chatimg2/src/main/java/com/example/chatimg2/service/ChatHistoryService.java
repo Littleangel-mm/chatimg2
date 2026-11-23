@@ -1,5 +1,10 @@
 package com.example.chatimg2.service;
 
+import com.example.chatimg2.dto.ChatConversationRequest;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
+import java.util.UUID;
+import java.nio.charset.StandardCharsets;
 import com.example.chatimg2.dto.ChatConversationDto;
 import com.example.chatimg2.dto.ChatMessageDto;
 import com.example.chatimg2.dto.ChatSyncRequest;
@@ -72,7 +77,7 @@ public class ChatHistoryService {
                     .toList();
             if (!recordIds.isEmpty()) {
                 generationRecordRepository.findAllById(recordIds)
-                        .forEach(record -> generationRecords.put(record.getId(), record));
+                        .stream().filter(record -> user.getId().equals(record.getUserId())).forEach(record -> generationRecords.put(record.getId(), record));
             }
             List<String> assistantClientIds = messages.stream()
                     .filter(message -> "assistant".equals(message.getRole()))
@@ -125,75 +130,86 @@ public class ChatHistoryService {
 
     @Transactional
     public ChatSyncResponse sync(UserAccount user, ChatSyncRequest request) {
+        throw new ResponseStatusException(HttpStatus.GONE, "旧版会话同步已停用，请刷新客户端并重新加载服务端会话");
+    }
+
+    @Transactional
+    public ChatConversationDto create(UserAccount user, ChatConversationRequest request) {
         lockUserForWrite(user);
-        List<ChatConversationDto> incoming = request.getConversations() == null ? List.of() : request.getConversations();
-        int messageCount = incoming.stream()
-                .mapToInt(conversation -> conversation.getMessages() == null ? 0 : conversation.getMessages().size())
-                .sum();
-        log.info("Chat sync start: user={}, conversations={}, messages={}",
-                user.getEmail(), incoming.size(), messageCount);
-        Set<String> deletedClientIds = normalizedClientIds(request.getDeletedClientIds());
-        Set<String> processedConversationIds = new HashSet<>();
-
-        List<ChatConversation> existing = conversationRepository.findByUserIdOrderByUpdatedAtDesc(user.getId());
-        Map<String, ChatConversation> existingByClientId = new HashMap<>();
-        Set<String> deletedExistingClientIds = new HashSet<>();
-        for (ChatConversation conversation : existing) {
-            if (conversation.getClientId() != null) {
-                if (conversation.getDeletedAt() != null) {
-                    deletedExistingClientIds.add(conversation.getClientId());
-                } else {
-                    existingByClientId.putIfAbsent(conversation.getClientId(), conversation);
-                }
-            }
+        if (request == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请求不能为空");
+        validateType(request.getType());
+        String requestId = request.getClientRequestId();
+        if (requestId != null && (requestId.isBlank() || requestId.length() > 120)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "clientRequestId长度必须为1至120");
         }
-
-        LocalDateTime now = LocalDateTime.now();
-        for (String clientId : deletedClientIds) {
-            ChatConversation conversation = existingByClientId.get(clientId);
-            if (conversation != null && conversation.getDeletedAt() == null) {
-                conversation.setDeletedAt(now);
-                conversation.setUpdatedAt(now);
-                conversationRepository.save(conversation);
-            }
+        String clientId = requestId == null ? UUID.randomUUID().toString()
+                : UUID.nameUUIDFromBytes(("chat-create:" + user.getId() + ":" + requestId)
+                        .getBytes(StandardCharsets.UTF_8)).toString();
+        List<ChatConversation> previous = conversationRepository.findAllByUserIdAndClientId(user.getId(), clientId);
+        if (previous.stream().anyMatch(item -> item.getDeletedAt() != null)) {
+            throw new ResponseStatusException(HttpStatus.GONE, "对话已删除，请使用新的创建请求键");
         }
+        if (!previous.isEmpty()) return conversationSnapshot(user, clientId);
+        ChatConversation conversation = new ChatConversation();
+        conversation.setUserId(user.getId());
+        conversation.setUserEmail(authService.normalizeEmail(user.getEmail()));
+        conversation.setClientId(clientId);
+        conversation.setTitle(safeTitle(request.getTitle()));
+        conversation.setConversationType(request.getType());
+        conversation.setCreatedAt(LocalDateTime.now());
+        conversation.setUpdatedAt(conversation.getCreatedAt());
+        conversationRepository.save(conversation);
+        return toDto(conversation, List.of(), Map.of(), Map.of(), Map.of(), Map.of());
+    }
 
-        for (ChatConversationDto dto : incoming) {
-            String clientId = normalizedClientId(dto.getClientId());
-            if (clientId == null) {
-                continue;
-            }
-            if (deletedClientIds.contains(clientId)
-                    || deletedExistingClientIds.contains(clientId)
-                    || !processedConversationIds.add(clientId)) {
-                continue;
-            }
-            ChatConversation conversation = existingByClientId.getOrDefault(clientId, new ChatConversation());
-            if (conversation.getDeletedAt() != null) {
-                continue;
-            }
-            boolean isNewConversation = conversation.getId() == null;
-            LocalDateTime incomingUpdatedAt = fromMillis(dto.getUpdatedAt());
-            conversation.setUserId(user.getId());
-            conversation.setUserEmail(authService.normalizeEmail(user.getEmail()));
-            conversation.setClientId(clientId);
-            if (isNewConversation || conversation.getCreatedAt() == null) {
-                conversation.setCreatedAt(fromMillis(dto.getCreatedAt()));
-            }
-            if (isNewConversation || conversation.getUpdatedAt() == null
-                    || !incomingUpdatedAt.isBefore(conversation.getUpdatedAt())) {
-                conversation.setTitle(safeTitle(dto.getTitle()));
-                conversation.setConversationType(resolveType(dto.getType()));
-                conversation.setUpdatedAt(incomingUpdatedAt);
-            }
-            conversation = conversationRepository.save(conversation);
-
-            upsertMessages(conversation.getId(), dto.getMessages(), user.getId());
+    @Transactional
+    public ChatSyncResponse update(UserAccount user, String clientId, ChatConversationRequest request) {
+        lockUserForWrite(user);
+        ChatConversation conversation = requireConversation(user, clientId);
+        if (request == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请求不能为空");
+        if (request.getType() != null) {
+            validateType(request.getType());
+            conversation.setConversationType(request.getType());
         }
+        if (request.getTitle() != null) conversation.setTitle(safeTitle(request.getTitle()));
+        conversation.setUpdatedAt(LocalDateTime.now());
+        conversationRepository.save(conversation);
+        return load(user);
+    }
 
-        ChatSyncResponse response = load(user);
-        response.setActiveId(request.getActiveId());
-        return response;
+    @Transactional
+    public ChatSyncResponse messages(UserAccount user, String clientId, ChatConversationDto request) {
+        lockUserForWrite(user);
+        ChatConversation conversation = requireConversation(user, clientId);
+        if (request == null || request.getMessages() == null || request.getMessages().size() > 500
+                || request.getMessages().stream().anyMatch(java.util.Objects::isNull)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "messages必须为至多500条消息的数组");
+        }
+        upsertMessages(conversation.getId(), request.getMessages(), user.getId());
+        conversation.setUpdatedAt(LocalDateTime.now());
+        conversationRepository.save(conversation);
+        return load(user);
+    }
+
+    public ChatConversation requireConversation(UserAccount user, String clientId) {
+        String id = normalizedClientId(clientId);
+        if (id == null || id.length() > 80) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "会话ID无效");
+        if (conversationRepository.findDeletedClientIdsByUserId(user.getId()).contains(id)) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "对话不存在或已删除，请新建对话");
+        }
+        return conversationRepository.findFirstByUserIdAndClientIdAndDeletedAtIsNull(user.getId(), id)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "对话不存在或已删除，请新建对话"));
+    }
+
+    private ChatConversationDto conversationSnapshot(UserAccount user, String clientId) {
+        return load(user).getConversations().stream().filter(item -> clientId.equals(item.getClientId()))
+                .findFirst().orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "对话不存在"));
+    }
+
+    private void validateType(String type) {
+        if (type == null || !Set.of("text2img", "img2img", "text2video", "image2video", "prompt_assistant").contains(type)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "会话类型无效");
+        }
     }
 
     @Transactional
@@ -326,13 +342,23 @@ public class ChatHistoryService {
         for (ChatMessageDto dto : dtos) {
             String role = resolveRole(dto.getRole());
             if (role == null) {
-                continue;
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "消息role无效");
             }
             String clientId = normalizedClientId(dto.getClientId());
+            if (clientId == null || clientId.length() > 120) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "消息ID无效");
             if (clientId == null || !processedClientIds.add(clientId)) {
                 continue;
             }
             ChatMessage message = resolveExistingMessage(clientId, existingByClientId, existingById);
+            // Server-owned prompt assistant input must survive stale sync and role/source edits.
+            if (isStoredAssistantInput(message) || isTerminalStatus(message.getIntent())
+                    || ("assistant".equals(message.getRole()) && message.getMetadata() != null && message.getMetadata().contains("\"prompt_assistant\""))) {
+                messages.add(message);
+                continue;
+            }
+            if (message.getRole() != null && !message.getRole().equals(role)) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "消息role不可修改");
+            }
             message.setConversationId(conversationId);
             message.setClientId(clientId);
             message.setRole(role);
@@ -358,7 +384,10 @@ public class ChatHistoryService {
                 message.setImagePath(sourceImagePath);
             }
             if (message.getGenerationRecordId() == null && dto.getRecordId() != null) {
-                message.setGenerationRecordId(dto.getRecordId());
+                generationRecordRepository.findById(dto.getRecordId())
+                        .filter(record -> userId.equals(record.getUserId()))
+                        .filter(record -> clientId.equals(record.getClientMessageId()))
+                        .ifPresent(record -> message.setGenerationRecordId(record.getId()));
             }
             String videoTaskCode = safeVideoTaskCode(dto.getVideoTaskCode());
             if (message.getVideoTaskCode() == null && videoTaskCode != null
@@ -367,7 +396,7 @@ public class ChatHistoryService {
             }
             if (!statusRegression && !storedAssistantReply
                     && dto.getMetadata() != null && dto.getMetadata().length() <= 20000) {
-                message.setMetadata(dto.getMetadata());
+                message.setMetadata(sanitizeClientMetadata(dto.getMetadata()));
             }
             if (message.getCreatedAt() == null) {
                 message.setCreatedAt(fromMillis(dto.getCreatedAt()));
@@ -377,6 +406,27 @@ public class ChatHistoryService {
         if (!messages.isEmpty()) {
             messageRepository.saveAll(messages);
         }
+    }
+
+    private boolean isStoredAssistantInput(ChatMessage message) {
+        if (!"user".equals(message.getRole()) || message.getMetadata() == null) return false;
+        try {
+            return "prompt_assistant".equals(new com.fasterxml.jackson.databind.ObjectMapper()
+                    .readTree(message.getMetadata()).path("kind").asText());
+        } catch (Exception e) { return false; }
+    }
+
+    private String sanitizeClientMetadata(String metadata) {
+        try {
+            com.fasterxml.jackson.databind.JsonNode node = new com.fasterxml.jackson.databind.ObjectMapper().readTree(metadata);
+            if (!node.isObject()) return null;
+            // Only the assistant upload endpoint may issue image references. Sync never grants read authority.
+            ((com.fasterxml.jackson.databind.node.ObjectNode) node).remove("sourceImages");
+            if ("prompt_assistant".equals(node.path("kind").asText())) {
+                ((com.fasterxml.jackson.databind.node.ObjectNode) node).remove("kind");
+            }
+            return node.toString();
+        } catch (Exception e) { return null; }
     }
 
     private ChatMessage resolveExistingMessage(String clientId, Map<String, ChatMessage> existingByClientId,
@@ -421,7 +471,7 @@ public class ChatHistoryService {
         return clientId.trim();
     }
 
-    private void lockUserForWrite(UserAccount user) {
+    public void lockUserForWrite(UserAccount user) {
         if (user == null || user.getId() == null) {
             throw new IllegalArgumentException("User is required for chat synchronization");
         }

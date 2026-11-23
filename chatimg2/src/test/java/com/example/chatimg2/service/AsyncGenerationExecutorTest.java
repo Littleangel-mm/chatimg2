@@ -46,27 +46,25 @@ class AsyncGenerationExecutorTest {
         when(recordRepository.findById(12)).thenReturn(java.util.Optional.of(record));
         when(storageConfig.resolveSourceImageFile("sources/first.png")).thenReturn(first);
         when(storageConfig.resolveSourceImageFile("sources/second.jpg")).thenReturn(second);
-        ReflectionTestUtils.setField(executor, "img2imgModel", "gpt-image-2");
         when(imageApiClient.imageEdit(org.mockito.ArgumentMatchers.eq("combine"),
-                org.mockito.ArgumentMatchers.<byte[]>anyList(), org.mockito.ArgumentMatchers.eq("gpt-image-2")))
+                org.mockito.ArgumentMatchers.<byte[]>anyList(), org.mockito.ArgumentMatchers.eq("gpt-image-2.5-sunburst")))
                 .thenReturn("https://cdn.example/result.png");
         ReflectionTestUtils.invokeMethod(executor, "runLockedGeneration",
-                12, "TASK-1", "combine", "img2img", "sources/first.png", null, System.currentTimeMillis());
+                12, "TASK-1", "combine", "img2img", "sources/first.png", null, System.currentTimeMillis(), "gpt-image-2.5-sunburst");
         verify(imageApiClient).imageEdit(org.mockito.ArgumentMatchers.eq("combine"),
                 org.mockito.ArgumentMatchers.<List<byte[]>>argThat(images -> images.size() == 2
                     && java.util.Arrays.equals(images.get(0), new byte[]{1, 2})
                     && java.util.Arrays.equals(images.get(1), new byte[]{3, 4})),
-                org.mockito.ArgumentMatchers.eq("gpt-image-2"));
+                org.mockito.ArgumentMatchers.eq("gpt-image-2.5-sunburst"));
     }
 
     @Test
     void storesRemoteResultBeforeQueueingLocalBackup() {
-        ReflectionTestUtils.setField(executor, "text2imgModel", "gpt-image-2");
         String remoteUrl = "https://cdn.example/result.png";
         when(imageApiClient.textToImage("提示词", "gpt-image-2", List.of())).thenReturn(remoteUrl);
 
         ReflectionTestUtils.invokeMethod(executor, "runLockedGeneration",
-                12, "TASK-1", "提示词", "text2img", null, "user@qq.com", System.currentTimeMillis());
+                12, "TASK-1", "提示词", "text2img", null, "user@qq.com", System.currentTimeMillis(), "gpt-image-2");
 
         InOrder order = inOrder(imageApiClient, recordService, imageResultDeliveryService);
         order.verify(imageApiClient).textToImage("提示词", "gpt-image-2", List.of());
@@ -76,16 +74,24 @@ class AsyncGenerationExecutorTest {
 
     @Test
     void keepsCompletedRemoteResultWhenBackupQueueRejectsTask() {
-        ReflectionTestUtils.setField(executor, "text2imgModel", "gpt-image-2");
         String remoteUrl = "https://cdn.example/result.png";
         when(imageApiClient.textToImage("提示词", "gpt-image-2", List.of())).thenReturn(remoteUrl);
         doThrow(new IllegalStateException("backup queue full"))
                 .when(imageResultDeliveryService).retrySavedRemoteImage(12);
 
         ReflectionTestUtils.invokeMethod(executor, "runLockedGeneration",
-                12, "TASK-1", "提示词", "text2img", null, "user@qq.com", System.currentTimeMillis());
+                12, "TASK-1", "提示词", "text2img", null, "user@qq.com", System.currentTimeMillis(), "gpt-image-2");
 
         verify(recordService).markRemoteImageAvailable(12, remoteUrl);
         verify(imageResultDeliveryService).retrySavedRemoteImage(12);
+    }
+
+    @Test
+    void usesFlareForTextGeneration() {
+        when(imageApiClient.textToImage("prompt", "gpt-image-2.5-flare", List.of()))
+                .thenReturn("https://cdn.example/image.png");
+        ReflectionTestUtils.invokeMethod(executor, "runLockedGeneration", 12, "TASK-1", "prompt",
+                "text2img", null, null, System.currentTimeMillis(), "gpt-image-2.5-flare");
+        verify(imageApiClient).textToImage("prompt", "gpt-image-2.5-flare", List.of());
     }
 }

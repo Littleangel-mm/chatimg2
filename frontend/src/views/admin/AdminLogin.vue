@@ -31,12 +31,12 @@ async function submit() {
 
       <form @submit.prevent="submit">
         <div class="field">
-          <label>用户名</label>
-          <input v-model="username" type="text" autocomplete="username" />
+          <label for="admin-username">账号</label>
+          <input id="admin-username" v-model="username" type="text" autocomplete="username" required />
         </div>
         <div class="field">
-          <label>密码</label>
-          <input v-model="password" type="password" autocomplete="current-password" />
+          <label for="admin-password">密码</label>
+          <input id="admin-password" v-model="password" type="password" autocomplete="current-password" required />
         </div>
         <p v-if="error" class="error">{{ error }}</p>
         <button type="submit" class="btn-primary full tap" :disabled="adminStore.loading">

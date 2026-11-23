@@ -31,19 +31,13 @@ public class AsyncGenerationExecutor {
     @Value("${app.generation.lock.ttl-ms:1800000}")
     private long generationLockTtlMs;
 
-    @Value("${app.api.model.text2img:gpt-image-2}")
-    private String text2imgModel;
-
-    @Value("${app.api.model.img2img:gpt-image-2}")
-    private String img2imgModel;
-
     private static final String CONTENT_POLICY_ADVICE_PREFIX = "CONTENT_POLICY_ADVICE:";
     private static final String IMG2IMG_USER_ERROR = "生成失败，请更换图片重试";
     private static final String TEXT2IMG_USER_ERROR = "生成失败，请稍后重试";
 
     @Async("generationExecutor")
     public void runGeneration(Integer recordId, String taskCode, Integer keyId, Integer userId, String prompt,
-                              String generationType, String sourceImagePath, String ownerFolder) {
+                              String generationType, String sourceImagePath, String ownerFolder, String model) {
         String lockKey = "generation:record:" + recordId;
         Optional<DistributedLockService.LockToken> lock;
         try {
@@ -64,7 +58,7 @@ public class AsyncGenerationExecutor {
                     lock.orElseThrow(), Duration.ofMillis(generationLockTtlMs));
             log.info("Async generation started: recordId={}, taskCode={}, type={}",
                     recordId, taskCode, generationType);
-            runLockedGeneration(recordId, taskCode, prompt, generationType, sourceImagePath, ownerFolder, startedAt);
+            runLockedGeneration(recordId, taskCode, prompt, generationType, sourceImagePath, ownerFolder, startedAt, model);
         } catch (Exception e) {
             log.error("Async generation failed: recordId={}, taskCode={}", recordId, taskCode, e);
             markGenerationFailed(recordId, keyId, userId, generationType, e);
@@ -77,7 +71,8 @@ public class AsyncGenerationExecutor {
     }
 
     private void runLockedGeneration(Integer recordId, String taskCode, String prompt, String generationType,
-                                     String sourceImagePath, String ownerFolder, long startedAt) throws Exception {
+                                     String sourceImagePath, String ownerFolder, long startedAt, String model) throws Exception {
+        ImageModelCatalog.requireAllowed(model);
         String imageUrl;
         if ("img2img".equals(generationType)) {
             List<String> savedPaths = recordRepository.findById(recordId)
@@ -91,9 +86,9 @@ public class AsyncGenerationExecutor {
             imageUrl = imageApiClient.imageEdit(
                     prompt,
                     imageBytes,
-                    img2imgModel);
+                    model);
         } else {
-            imageUrl = imageApiClient.textToImage(prompt, text2imgModel, List.of());
+            imageUrl = imageApiClient.textToImage(prompt, model, List.of());
         }
 
         recordService.markRemoteImageAvailable(recordId, imageUrl);

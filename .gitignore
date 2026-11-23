@@ -35,3 +35,17 @@ chatimg2/img/
 chatseedance2/video-media/
 video-media/
 nul
+
+# Python deployment CLI cache
+deploy/__pycache__/
+
+# Local deployment credential; never commit
+/deploy/credentials.local.json
+
+# Local deployment logs
+/deploy/logs/
+
+# Local test logs and scripts tied to a specific production incident
+*.log
+/deploy/repair_credit_carryover.py
+/deploy/verify_live_ui.cjs

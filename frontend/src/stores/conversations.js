@@ -1,36 +1,9 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import api from '../api'
 import { getImageUrl } from '../api'
 import { friendlyGenerationError, resolveGenerationStatus } from '../utils/generation'
 import { isAssistantReply, messageStatus } from '../utils/assistant'
-
-const STORAGE_PREFIX = 'conversations_'
-const STORAGE_VERSION = 2
-
-function storageKey(keyCode) {
-  return `${STORAGE_PREFIX}${keyCode || 'guest'}`
-}
-
-function readStored(keyCode) {
-  try {
-    return JSON.parse(localStorage.getItem(storageKey(keyCode)) || 'null')
-  } catch {
-    return null
-  }
-}
-
-function writeStored(keyCode, data) {
-  try {
-    localStorage.setItem(storageKey(keyCode), JSON.stringify(data))
-  } catch (error) {
-    console.warn('Local chat cache is full; keeping conversation in memory', error)
-  }
-}
-
-function hasAuthToken() {
-  return !!localStorage.getItem('authToken')
-}
 
 function isVideoType(type) {
   return type === 'text2video' || type === 'image2video'
@@ -49,18 +22,40 @@ function normalizeConversationType(type) {
   return 'text2img'
 }
 
+function parseMetadata(value) {
+  if (value && typeof value === 'object') return value
+  try { return JSON.parse(value || 'null') } catch { return null }
+}
+
 function sourceImages(message) {
   const images = Array.isArray(message?.sourceImages)
     ? message.sourceImages.filter(value => typeof value === 'string' && value)
     : []
   if (images.length) return images
-  return message?.sourceImage ? [message.sourceImage] : []
+  const metadataImages = parseMetadata(message?.metadata)?.sourceImages
+  if (Array.isArray(metadataImages) && metadataImages.length) return metadataImages.filter(value => typeof value === 'string' && value)
+  const first = message?.sourceImage || message?.sourceImageUrl
+  return first ? [first] : []
 }
 
 function mergeSourceImages(primary, secondary) {
   const primaryImages = sourceImages(primary)
   const secondaryImages = sourceImages(secondary)
-  return secondaryImages.length > primaryImages.length ? secondaryImages : primaryImages
+  // Prefer a complete durable server list to local data URLs, but never lose attachments
+  // when an older sync response contains only the first image or none.
+  if (secondaryImages.length > primaryImages.length) return secondaryImages
+  if (secondaryImages.length === primaryImages.length &&
+      primaryImages.some(image => image.startsWith('data:')) &&
+      secondaryImages.every(image => !image.startsWith('data:'))) return secondaryImages
+  return primaryImages
+}
+
+function metadataForSync(message) {
+  const metadata = { ...(parseMetadata(message.metadata) || {}), ...(message.assistant || {}) }
+  const images = sourceImages(message).filter(image => !/^(data:|blob:)/i.test(image))
+  delete metadata.sourceImages
+  if (images.length) metadata.sourceImages = images
+  return Object.keys(metadata).length ? JSON.stringify(metadata) : null
 }
 
 function recordIdEquals(a, b) {
@@ -140,6 +135,10 @@ function canRecoverRecordForMessage(record, conv, msg, userMsg) {
     isNearMessageTime(record, msg, userMsg)
 }
 
+function hasAuthToken() {
+  return !!localStorage.getItem('authToken')
+}
+
 function uid() {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`
 }
@@ -165,15 +164,46 @@ export const useConversationsStore = defineStore('conversations', () => {
   const boundKeyCode = ref('')
   const pendingPrompt = ref('')
   const deletedConversationIds = ref(new Set())
-  let remoteSyncTimer = null
+  const pendingMessages = new Map()
+  const pendingDeletes = new Set()
+  const lastError = ref('')
+  let ownerEpoch = 0
+  let mutationGeneration = 0
   let remoteLoading = false
   let remoteSyncing = false
   let pendingRemoteSync = false
+  let remoteSyncTimer = null
+  let remoteLoadPromise = null
+  let restoringSelection = false
   const lastActiveByArea = {
     image: null,
     video: null
   }
   const pendingDeleteRequests = new Map()
+
+  // Store navigation only. Conversation contents and deletion status come from the server.
+  function selectionKey() {
+    return boundKeyCode.value ? `chat-selection:${boundKeyCode.value}` : null
+  }
+
+  function saveSelection() {
+    if (restoringSelection) return
+    try {
+      const key = selectionKey()
+      if (key) sessionStorage.setItem(key, JSON.stringify({ activeId: activeId.value, ...lastActiveByArea }))
+    } catch { /* Storage may be disabled; in-memory selection still works. */ }
+  }
+
+  function restoreSelection() {
+    try {
+      const selection = JSON.parse(sessionStorage.getItem(selectionKey()) || 'null')
+      activeId.value = typeof selection?.activeId === 'string' ? selection.activeId : null
+      lastActiveByArea.image = typeof selection?.image === 'string' ? selection.image : null
+      lastActiveByArea.video = typeof selection?.video === 'string' ? selection.video : null
+    } catch { /* Ignore malformed navigation state. */ }
+  }
+
+  watch(activeId, saveSelection, { flush: 'sync' })
 
   const activeConversation = computed(() =>
     conversations.value.find(c => c.id === activeId.value) ?? null
@@ -183,35 +213,40 @@ export const useConversationsStore = defineStore('conversations', () => {
     [...conversations.value].sort((a, b) => b.updatedAt - a.updatedAt)
   )
 
-  function persist() {
-    persistLocal()
-    scheduleRemoteSync()
-  }
+  const hasProcessingMessages = computed(() => conversations.value.some(conv =>
+    (conv.messages || []).some(msg => msg.role === 'assistant' &&
+      (msg.videoTask ? msg.videoTask.status === 'processing' && msg.videoTask.detailStatus !== 'submission_unknown'
+        : messageStatus(msg) === 'processing'))
+  ))
 
-  function persistLocal() {
-    if (!boundKeyCode.value) return
-    writeStored(boundKeyCode.value, {
-      version: STORAGE_VERSION,
-      conversations: conversations.value,
-      activeId: activeId.value,
-      deletedConversationIds: [...deletedConversationIds.value]
-    })
+  function persist() {
+    scheduleRemoteSync()
   }
 
   function bindKeyCode(keyCode) {
     const normalized = (keyCode || '').trim().toUpperCase()
     if (boundKeyCode.value === normalized) return
+    restoringSelection = true
+    ownerEpoch += 1
+    remoteLoadPromise = null
+    remoteLoading = false
     boundKeyCode.value = normalized
-    const stored = readStored(normalized)
-    conversations.value = stored?.conversations ?? []
-    activeId.value = stored?.activeId ?? conversations.value[0]?.id ?? null
+    const staleKeys = []
+    for (let index = 0; index < localStorage.length; index += 1) {
+      const key = localStorage.key(index)
+      if (key?.startsWith('conversations_')) staleKeys.push(key)
+    }
+    staleKeys.forEach(key => localStorage.removeItem(key))
+    conversations.value = []
+    activeId.value = null
     lastActiveByArea.image = null
     lastActiveByArea.video = null
-    const active = conversations.value.find(conv => conv.id === activeId.value)
-    if (active) lastActiveByArea[generationArea(active.type)] = active.id
-    deletedConversationIds.value = new Set(
-      stored?.version === STORAGE_VERSION ? (stored.deletedConversationIds ?? []) : []
-    )
+    restoreSelection()
+    restoringSelection = false
+    deletedConversationIds.value = new Set()
+    pendingMessages.clear()
+    pendingDeletes.clear()
+    lastError.value = ''
   }
 
   function resetSession() {
@@ -225,32 +260,12 @@ export const useConversationsStore = defineStore('conversations', () => {
     boundKeyCode.value = ''
     pendingPrompt.value = ''
     deletedConversationIds.value = new Set()
-  }
-
-  function toRemotePayload() {
-    return {
-      activeId: activeId.value,
-      deletedClientIds: [...deletedConversationIds.value],
-      conversations: conversations.value.map(conv => ({
-        clientId: conv.id,
-        title: conv.title,
-        type: conv.type,
-        createdAt: conv.createdAt,
-        updatedAt: conv.updatedAt,
-        messages: (conv.messages || []).map(msg => ({
-          clientId: msg.id,
-          role: msg.role,
-          content: msg.content || '',
-          sourceImage: msg.sourceImage && !msg.sourceImage.startsWith('data:') ? msg.sourceImage : null,
-          recordId: msg.recordId || msg.record?.id || null,
-          videoTaskCode: msg.videoTaskCode || msg.videoTask?.taskCode || null,
-          status: messageStatusForSync(msg),
-          errorMessage: messageErrorForSync(msg),
-          metadata: msg.assistant ? JSON.stringify(msg.assistant) : (msg.metadata || null),
-          createdAt: msg.createdAt
-        }))
-      }))
-    }
+    pendingMessages.clear()
+    pendingDeletes.clear()
+    ownerEpoch += 1
+    remoteLoadPromise = null
+    remoteLoading = false
+    lastError.value = ''
   }
 
   function materializeRemoteConversation(conv) {
@@ -264,8 +279,8 @@ export const useConversationsStore = defineStore('conversations', () => {
         id: msg.clientId || uid(),
         role: msg.role,
         content: msg.content || '',
-        sourceImage: msg.sourceImage || null,
-        sourceImages: msg.sourceImage ? [msg.sourceImage] : [],
+        sourceImage: sourceImages(msg)[0] || null,
+        sourceImages: sourceImages(msg),
         recordId: msg.recordId || null,
         record: msg.recordId ? {
           id: msg.recordId,
@@ -287,7 +302,7 @@ export const useConversationsStore = defineStore('conversations', () => {
         createdAt: msg.createdAt || Date.now()
       })).map(message => {
         if (message.metadata) {
-          try { message.assistant = JSON.parse(message.metadata) } catch { /* ignore malformed metadata */ }
+          if (message.role === 'assistant') message.assistant = parseMetadata(message.metadata)
         }
         if (conv.type === 'prompt_assistant' && message.role === 'assistant' && !message.record) {
           message.assistant ||= { kind: 'prompt_assistant' }
@@ -324,6 +339,7 @@ export const useConversationsStore = defineStore('conversations', () => {
         videoTask: localMsg.videoTask || remoteMsg.videoTask || null
       }
       merged.sourceImages = mergeSourceImages(localMsg, remoteMsg)
+      merged.sourceImage = merged.sourceImages[0] || null
       return merged
     }
     const remoteHasResult = remoteStatus === 'completed' || remoteStatus === 'failed' || !!remoteMsg.recordId
@@ -336,6 +352,7 @@ export const useConversationsStore = defineStore('conversations', () => {
         videoTask: remoteMsg.videoTask || localMsg.videoTask || null
       }
       merged.sourceImages = mergeSourceImages(remoteMsg, localMsg)
+      merged.sourceImage = merged.sourceImages[0] || null
       return merged
     }
     const merged = {
@@ -346,6 +363,7 @@ export const useConversationsStore = defineStore('conversations', () => {
       videoTask: localMsg.videoTask || remoteMsg.videoTask || null
     }
     merged.sourceImages = mergeSourceImages(localMsg, remoteMsg)
+    merged.sourceImage = merged.sourceImages[0] || null
     return merged
   }
 
@@ -369,239 +387,198 @@ export const useConversationsStore = defineStore('conversations', () => {
     }
   }
 
-  function applyRemotePayload(payload) {
-    const remoteConversations = payload?.conversations || []
-    const serverDeletedIds = (payload?.deletedClientIds || []).filter(Boolean)
-    deletedConversationIds.value = new Set([
-      ...deletedConversationIds.value,
-      ...serverDeletedIds
-    ])
-    const retainedLocalConversations = conversations.value.filter(
-      conv => !deletedConversationIds.value.has(conv.id)
-    )
-
-    if (!remoteConversations.length) {
-      conversations.value = retainedLocalConversations
-      if (conversations.value.length) {
-        persistLocal()
-        return false
-      }
-      activeId.value = null
-      persistLocal()
-      return true
+  function applyRemotePayload(payload, epoch = ownerEpoch) {
+    if (epoch !== ownerEpoch) return false
+    const remoteConversations = Array.isArray(payload?.conversations) ? payload.conversations : []
+    const serverIds = new Set(remoteConversations.map(conv => conv.clientId).filter(Boolean))
+    deletedConversationIds.value = new Set([...deletedConversationIds.value, ...(payload?.deletedClientIds || []), ...pendingDeletes].filter(Boolean))
+    const localById = new Map(conversations.value.map(conv => [conv.id, conv]))
+    const nextConversations = remoteConversations.map(conv => {
+      const remote = materializeRemoteConversation(conv)
+      const local = localById.get(remote.id)
+      const next = pendingMessages.has(remote.id) ? mergeConversation(local, remote) : remote
+      // Retain Vue object identity for unchanged messages and their images.
+      return local && JSON.stringify(local) === JSON.stringify(next) ? local : next
+    }).filter(conv => !deletedConversationIds.value.has(conv.id) && !pendingDeletes.has(conv.id))
+    nextConversations.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    if (nextConversations.length !== conversations.value.length ||
+        nextConversations.some((conv, index) => conv !== conversations.value[index])) {
+      conversations.value = nextConversations
     }
-
-    const preferredActiveId = activeId.value
-    const localById = new Map(retainedLocalConversations.map(conv => [conv.id, conv]))
-    const remoteIds = new Set()
-
-    const merged = remoteConversations
-      .filter(conv => {
-        const clientId = conv.clientId
-        return !clientId || !deletedConversationIds.value.has(clientId)
-      })
-      .map(conv => {
-        const remoteConv = materializeRemoteConversation(conv)
-        remoteIds.add(remoteConv.id)
-        return mergeConversation(localById.get(remoteConv.id), remoteConv)
-      })
-
-    for (const localConv of retainedLocalConversations) {
-      if (!remoteIds.has(localConv.id)) {
-        merged.push(localConv)
+    activeId.value = conversations.value.some(conv => conv.id === activeId.value)
+      ? activeId.value : conversations.value[0]?.id || null
+    for (const area of ['image', 'video']) {
+      if (!conversations.value.some(conv => conv.id === lastActiveByArea[area] && generationArea(conv.type) === area)) {
+        lastActiveByArea[area] = null
       }
     }
-
-    conversations.value = merged.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-    activeId.value = conversations.value.some(conv => conv.id === preferredActiveId)
-      ? preferredActiveId
-      : conversations.value.some(conv => conv.id === payload.activeId)
-        ? payload.activeId
-        : conversations.value[0]?.id || null
-    persistLocal()
+    if (activeConversation.value) lastActiveByArea[generationArea(activeConversation.value.type)] = activeId.value
+    saveSelection()
     return true
   }
 
   function scheduleRemoteSync() {
     if (!hasAuthToken()) return
-    if (remoteLoading || remoteSyncing) {
-      pendingRemoteSync = true
-      return
-    }
     clearTimeout(remoteSyncTimer)
-    remoteSyncTimer = setTimeout(() => {
-      syncRemote().catch(() => {})
-    }, 500)
+    remoteSyncTimer = setTimeout(() => syncRemote().catch(() => false), 500)
+  }
+
+  function toRemoteMessage(msg) {
+    return { clientId: msg.id, role: msg.role, content: msg.content || '',
+      sourceImage: msg.sourceImage && !msg.sourceImage.startsWith('data:') ? msg.sourceImage : null,
+      recordId: msg.recordId || msg.record?.id || null, videoTaskCode: msg.videoTaskCode || msg.videoTask?.taskCode || null,
+      status: messageStatusForSync(msg), errorMessage: messageErrorForSync(msg), metadata: metadataForSync(msg), createdAt: msg.createdAt }
   }
 
   async function syncRemote() {
     if (!hasAuthToken()) return false
-    clearTimeout(remoteSyncTimer)
-    if (remoteLoading || remoteSyncing) {
-      pendingRemoteSync = true
-      return false
-    }
-    pendingRemoteSync = false
+    if (remoteLoading || remoteSyncing) { pendingRemoteSync = true; return false }
     remoteSyncing = true
+    const epoch = ownerEpoch
     try {
-      const payload = toRemotePayload()
-      const { data } = await api.post('/chat/sync', payload)
-      if (data.code === 200) {
-        applyRemotePayload(data.data)
+      for (const [id, messages] of [...pendingMessages]) {
+        if (epoch !== ownerEpoch) return false
+        const { data } = await api.post(`/chat/conversations/${encodeURIComponent(id)}/messages`, { messages: messages.map(toRemoteMessage) })
+        if (data.code !== 200) throw new Error(data.message || '会话消息保存失败')
+        applyRemotePayload(data.data, epoch)
+        pendingMessages.delete(id)
+        if (epoch === ownerEpoch) lastError.value = ''
       }
-      return data.code === 200
+      return true
     } catch (error) {
-      console.warn('Chat sync failed', error)
+      if (epoch === ownerEpoch) lastError.value = error?.response?.data?.message || error.message || '会话同步失败'
+      return false
+    } finally { remoteSyncing = false; if (pendingRemoteSync) { pendingRemoteSync = false; scheduleRemoteSync() } }
+  }
+
+  function loadRemote() {
+    if (!hasAuthToken() || remoteSyncing) return Promise.resolve(false)
+    if (remoteLoadPromise) return remoteLoadPromise
+    const epoch = ownerEpoch
+    remoteLoading = true
+    const operation = (async () => { try {
+      const { data } = await api.get('/chat/sync')
+      if (epoch !== ownerEpoch || data.code !== 200) return false
+      const result = applyRemotePayload(data.data, epoch)
+      if (epoch === ownerEpoch) lastError.value = ''
+      return result
+    } catch (error) {
+      if (epoch === ownerEpoch) lastError.value = error?.response?.data?.message || error.message || '会话加载失败'
       return false
     } finally {
-      remoteSyncing = false
-      if (pendingRemoteSync) {
-        scheduleRemoteSync()
+      if (epoch === ownerEpoch) {
+        remoteLoading = false
+        remoteLoadPromise = null
+        if (pendingRemoteSync) { pendingRemoteSync = false; scheduleRemoteSync() }
       }
-    }
+    } })()
+    remoteLoadPromise = operation
+    return operation
   }
 
-  async function loadRemote() {
-    if (!hasAuthToken() || remoteLoading || remoteSyncing) return false
-    remoteLoading = true
-    try {
-      const { data } = await api.get('/chat/sync')
-      if (data.code !== 200) return false
-      const applied = applyRemotePayload(data.data)
-      if (!applied && conversations.value.length) {
-        await syncRemote().catch(() => {})
-      }
-      return applied
-    } finally {
-      remoteLoading = false
-      if (pendingRemoteSync) {
-        scheduleRemoteSync()
-      }
-    }
-  }
-
-  function createConversation(type = 'text2img') {
+  async function createConversation(type = 'text2img') {
     const normalizedType = normalizeConversationType(type)
-    const conv = {
-      id: uid(),
-      title: normalizedType === 'img2img'
-        ? '新图生图'
-        : normalizedType === 'image2video'
-          ? '新图生视频'
-          : normalizedType === 'text2video'
-            ? '新视频'
-            : '新对话',
-      type: normalizedType,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-      messages: []
-    }
-    conversations.value.unshift(conv)
-    activeId.value = conv.id
-    lastActiveByArea[generationArea(conv.type)] = conv.id
-    persist()
-    return conv
+    if (!hasAuthToken()) return null
+    const epoch = ownerEpoch
+    const generation = ++mutationGeneration
+    try {
+      const { data } = await api.post('/chat/conversations', { type: normalizedType, clientRequestId: uid() })
+      if (epoch !== ownerEpoch || generation !== mutationGeneration || data.code !== 200 || !data.data?.clientId) return null
+      const conv = materializeRemoteConversation(data.data)
+      conversations.value = [conv, ...conversations.value.filter(item => item.id !== conv.id)]
+      activeId.value = conv.id
+      lastActiveByArea[generationArea(conv.type)] = conv.id
+      saveSelection()
+      return conv
+    } catch (error) { lastError.value = error?.response?.data?.message || error.message || '新建对话失败'; return null }
   }
 
   function selectConversation(id) {
     const conv = conversations.value.find(c => c.id === id)
     if (!conv) return null
     activeId.value = id
-    lastActiveByArea[generationArea(conv.type)] = conv.id
-    persist()
+    lastActiveByArea[generationArea(conv.type)] = id
+    saveSelection()
     return conv
   }
 
-  function activateGenerationArea(area = 'image') {
+  async function activateGenerationArea(area = 'image', { createIfMissing = true } = {}) {
+    const epoch = ownerEpoch
+    if (!conversations.value.length || remoteLoadPromise) {
+      const loaded = await loadRemote()
+      if (!loaded || epoch !== ownerEpoch) return null
+    }
     const targetArea = area === 'video' ? 'video' : 'image'
     const current = activeConversation.value
-    if (current) {
-      lastActiveByArea[generationArea(current.type)] = current.id
-      if (generationArea(current.type) === targetArea) return current
-    }
-
-    const rememberedId = lastActiveByArea[targetArea]
-    const remembered = rememberedId
-      ? conversations.value.find(conv => conv.id === rememberedId && generationArea(conv.type) === targetArea)
-      : null
+    if (current && generationArea(current.type) === targetArea) return current
+    const remembered = lastActiveByArea[targetArea]
+      ? conversations.value.find(conv => conv.id === lastActiveByArea[targetArea]) : null
     const target = remembered || sortedConversations.value.find(conv => generationArea(conv.type) === targetArea)
     if (target) return selectConversation(target.id)
-
-    return createConversation(targetArea === 'video' ? 'text2video' : 'text2img')
+    return createIfMissing ? createConversation(targetArea === 'video' ? 'text2video' : 'text2img') : null
   }
 
-  function renameConversation(id, title) {
+  async function renameConversation(id, title) {
     const conv = conversations.value.find(c => c.id === id)
-    if (!conv) return
     const next = (title || '').trim()
-    if (!next) return
-    conv.title = next
-    touchConversation(conv)
-    persist()
+    if (!conv || !next || !hasAuthToken()) return false
+    const epoch = ownerEpoch
+    try {
+      const { data } = await api.patch(`/chat/conversations/${encodeURIComponent(id)}`, { title: next })
+      if (epoch !== ownerEpoch || data.code !== 200) throw new Error(data.message || '重命名失败')
+      applyRemotePayload(data.data, epoch); lastError.value = ''; return true
+    } catch (error) {
+      if (epoch === ownerEpoch) lastError.value = error?.response?.data?.message || error.message || '重命名失败'
+      return false }
   }
 
-  function setConversationType(id, type) {
+  async function setConversationType(id, type) {
     const conv = conversations.value.find(c => c.id === id)
-    if (!conv) return null
     const nextType = normalizeConversationType(type)
+    if (!conv || !hasAuthToken()) return null
     if (conv.type === nextType) return conv
-    conv.type = nextType
-    lastActiveByArea[generationArea(nextType)] = conv.id
-    touchConversation(conv)
-    persist()
-    return conv
+    const epoch = ownerEpoch
+    try {
+      const { data } = await api.patch(`/chat/conversations/${encodeURIComponent(id)}`, { type: nextType })
+      if (epoch !== ownerEpoch || data.code !== 200) throw new Error(data.message || '切换类型失败')
+      applyRemotePayload(data.data, epoch)
+      lastError.value = ''
+      return conversations.value.find(item => item.id === id) || null
+    } catch (error) {
+      if (epoch === ownerEpoch) lastError.value = error?.response?.data?.message || error.message || '切换类型失败'
+      return null }
   }
 
-  function deleteConversation(id) {
-    if (lastActiveByArea.image === id) lastActiveByArea.image = null
-    if (lastActiveByArea.video === id) lastActiveByArea.video = null
-    if (id) {
-      deletedConversationIds.value.add(id)
-    }
+  async function deleteConversation(id) {
+    if (!id || !hasAuthToken() || pendingDeletes.has(id)) return false
+    const epoch = ownerEpoch
+    pendingDeletes.add(id)
+    const previousConversations = conversations.value
+    const previousActiveId = activeId.value
     conversations.value = conversations.value.filter(c => c.id !== id)
-    if (activeId.value === id) {
-      activeId.value = conversations.value[0]?.id ?? null
-    }
-    persist()
-    deleteRemote(id).catch(() => false)
+    deletedConversationIds.value = new Set([...deletedConversationIds.value, id])
+    if (activeId.value === id) activeId.value = conversations.value[0]?.id ?? null
+    try {
+      const { data } = await api.delete(`/chat/conversations/${encodeURIComponent(id)}`)
+      if (epoch !== ownerEpoch || data.code !== 200) throw new Error(data.message || '删除失败')
+      deletedConversationIds.value.add(id)
+      return true
+    } catch (error) {
+      lastError.value = error?.response?.data?.message || error.message || '删除失败'
+      if (epoch === ownerEpoch) {
+        deletedConversationIds.value.delete(id)
+        conversations.value = previousConversations
+        activeId.value = previousActiveId
+      }
+      return false
+    } finally { pendingDeletes.delete(id) }
   }
 
-  function deleteRemote(id) {
-    if (!id || !hasAuthToken()) return Promise.resolve(false)
-    if (pendingDeleteRequests.has(id)) return pendingDeleteRequests.get(id)
+  async function flushPendingDeletes() { return true }
 
-    const request = api.delete(`/chat/conversations/${encodeURIComponent(id)}`)
-      .then(({ data }) => {
-        if (data.code !== 200) return false
-        persistLocal()
-        return true
-      })
-      .catch(error => {
-        console.warn('Chat delete failed', error)
-        return false
-      })
-      .finally(() => pendingDeleteRequests.delete(id))
-
-    pendingDeleteRequests.set(id, request)
-    return request
-  }
-
-  async function flushPendingDeletes() {
-    if (!hasAuthToken()) return false
-    if (pendingDeleteRequests.size) {
-      await Promise.allSettled([...pendingDeleteRequests.values()])
-    }
-    if (deletedConversationIds.value.size) {
-      return syncRemote().catch(() => false)
-    }
-    return true
-  }
-
-  function ensureActive(type = 'text2img') {
-    if (!activeId.value || !conversations.value.some(c => c.id === activeId.value)) {
-      return createConversation(type)
-    }
-    return activeConversation.value
+  async function ensureActive(type = 'text2img') {
+    if (activeId.value && conversations.value.some(c => c.id === activeId.value)) return activeConversation.value
+    return createConversation(type)
   }
 
   function addExchange(conversationId, { prompt, sourceImage, sourceImages: inputImages, type }) {
@@ -613,6 +590,7 @@ export const useConversationsStore = defineStore('conversations', () => {
       id: uid(),
       role: 'user',
       content: prompt,
+      ...(type === 'prompt_assistant' ? { metadata: JSON.stringify({ kind: 'prompt_assistant' }) } : {}),
       sourceImage: sourceImage || null,
       sourceImages: Array.isArray(inputImages) ? inputImages.filter(Boolean) : (sourceImage ? [sourceImage] : []),
       createdAt: now
@@ -629,11 +607,17 @@ export const useConversationsStore = defineStore('conversations', () => {
     }
 
     conv.messages.push(userMsg, assistantMsg)
+    pendingMessages.set(conv.id, [...(conv.messages || [])])
     if (conv.messages.length === 2) {
       conv.title = defaultTitle(prompt, type || conv.type)
     }
     touchConversation(conv)
     persist()
+    if (hasAuthToken()) {
+      api.patch(`/chat/conversations/${encodeURIComponent(conv.id)}`, { title: conv.title }).catch(error => {
+        lastError.value = error?.response?.data?.message || error.message || '会话标题保存失败'
+      })
+    }
     return { userMsg, assistantMsg }
   }
 
@@ -986,47 +970,6 @@ export const useConversationsStore = defineStore('conversations', () => {
     return false
   }
 
-  function importFromHistory(history, keyCode) {
-    bindKeyCode(keyCode)
-    if (conversations.value.length > 0 || !history?.length) return
-
-    const imported = history.map(record => {
-      const type = record.generationType === 'img2img' ? 'img2img' : 'text2img'
-      const userMsg = {
-        id: uid(),
-        role: 'user',
-        content: record.prompt,
-        sourceImage: null,
-        createdAt: new Date(record.createdAt || Date.now()).getTime()
-      }
-      const status = resolveGenerationStatus(record)
-      const errorMessage = status === 'completed'
-        ? null
-        : (record.errorMessage ? friendlyGenerationError(record.errorMessage, record) : null)
-      const assistantMsg = {
-        id: uid(),
-        role: 'assistant',
-        recordId: record.id,
-        record: recordForMessage(record, status, errorMessage),
-        status,
-        errorMessage,
-        createdAt: new Date(record.createdAt || Date.now()).getTime() + 1
-      }
-      return {
-        id: uid(),
-        title: defaultTitle(record.prompt, type),
-        type,
-        createdAt: userMsg.createdAt,
-        updatedAt: assistantMsg.createdAt,
-        messages: [userMsg, assistantMsg]
-      }
-    })
-
-    conversations.value = imported.sort((a, b) => b.updatedAt - a.updatedAt)
-    activeId.value = conversations.value[0]?.id ?? null
-    persist()
-  }
-
   function imageUrlForMessage(msg) {
     if (!msg?.record) return ''
     return getImageUrl(msg.record)
@@ -1047,7 +990,9 @@ export const useConversationsStore = defineStore('conversations', () => {
     activeId,
     sidebarOpen,
     pendingPrompt,
+    lastError,
     activeConversation,
+    hasProcessingMessages,
     sortedConversations,
     bindKeyCode,
     resetSession,
@@ -1070,7 +1015,6 @@ export const useConversationsStore = defineStore('conversations', () => {
     syncFromHistoryRecords,
     syncVideoTask,
     syncVideoTasks,
-    importFromHistory,
     imageUrlForMessage,
     setPendingPrompt,
     consumePendingPrompt,

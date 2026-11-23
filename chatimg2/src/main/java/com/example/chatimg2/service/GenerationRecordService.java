@@ -46,6 +46,11 @@ public class GenerationRecordService {
 
     public PendingRecord createPendingRecord(Integer keyId, String prompt, String generationType,
                                              String sourceImagePath, String clientMessageId, java.util.List<String> sourcePaths) {
+        return createPendingRecord(keyId, prompt, generationType, sourceImagePath, clientMessageId, sourcePaths, null);
+    }
+
+    public PendingRecord createPendingRecord(Integer keyId, String prompt, String generationType,
+            String sourceImagePath, String clientMessageId, java.util.List<String> sourcePaths, String model) {
         String normalizedMessageId = normalizeClientMessageId(clientMessageId);
         return runDbOperationWithRetry(() -> requireTransactionResult(transactionTemplate.execute(status -> {
             ActivationKey key = keyRepository.findByIdForUpdate(keyId)
@@ -65,6 +70,7 @@ public class GenerationRecordService {
             GenerationRecord record = newPendingRecord(
                     keyId, null, null, prompt, generationType, sourceImagePath, normalizedMessageId);
             record.setSourceImagePaths(java.util.List.copyOf(sourcePaths));
+            record.setModel(model);
             record = recordRepository.save(record);
             return new PendingRecord(record, true);
         }), "创建生成记录失败"));
@@ -77,6 +83,11 @@ public class GenerationRecordService {
 
     public PendingRecord createPendingRecordForUser(UserAccount user, String prompt, String generationType,
                                                     String sourceImagePath, String clientMessageId, java.util.List<String> sourcePaths) {
+        return createPendingRecordForUser(user, prompt, generationType, sourceImagePath, clientMessageId, sourcePaths, null);
+    }
+
+    public PendingRecord createPendingRecordForUser(UserAccount user, String prompt, String generationType,
+            String sourceImagePath, String clientMessageId, java.util.List<String> sourcePaths, String model) {
         String normalizedMessageId = normalizeClientMessageId(clientMessageId);
         return runDbOperationWithRetry(() -> requireTransactionResult(transactionTemplate.execute(status -> {
             UserAccount lockedUser = userRepository.findByIdForUpdate(user.getId())
@@ -101,6 +112,7 @@ public class GenerationRecordService {
                     sourceImagePath,
                     normalizedMessageId);
             record.setSourceImagePaths(java.util.List.copyOf(sourcePaths));
+            record.setModel(model);
             record = recordRepository.save(record);
             return new PendingRecord(record, true);
         }), "创建生成记录失败"));

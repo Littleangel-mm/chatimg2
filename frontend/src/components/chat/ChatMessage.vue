@@ -8,6 +8,7 @@ import {
   resolveGenerationStatus
 } from '../../utils/generation'
 import ImageLightbox from '../ImageLightbox.vue'
+import UserAvatar from '../UserAvatar.vue'
 import { isAssistantReply } from '../../utils/assistant'
 
 const RECOVERY_GRACE_MS = 3 * 60 * 1000
@@ -110,7 +111,7 @@ function openPreview(url) {
 <template>
   <div class="message" :class="message.role">
     <div class="avatar">
-      <template v-if="message.role === 'user'">你</template>
+      <UserAvatar v-if="message.role === 'user'" :size="34" />
       <img
         v-else-if="!avatarFailed"
         :src="AI_AVATAR_URL"
@@ -129,7 +130,9 @@ function openPreview(url) {
           :src="sourceImageUrl"
           alt="参考图"
           class="source-thumb"
-          @click="openPreview(sourceImageUrl)"
+          tabindex="0" role="button"
+          @click.stop="openPreview(sourceImageUrl)"
+          @keydown.enter.prevent="openPreview(sourceImageUrl)"
           />
         </div>
         <p class="text">{{ message.content }}</p>

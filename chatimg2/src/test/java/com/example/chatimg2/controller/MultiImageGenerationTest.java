@@ -68,7 +68,7 @@ class MultiImageGenerationTest {
         String message = UUID.randomUUID().toString();
         var response = mvc.perform(multipart("/api/user/generate")
                 .file(file("sourceImages")).file(file("sourceImages"))
-                .param("prompt", "combine").param("clientMessageId", message)
+                .param("prompt", "combine").param("clientMessageId", message).param("model", "gpt-image-2.5-sunburst")
                 .header("Authorization", "Bearer " + token))
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data.sourceImagePaths.length()").value(2))
@@ -78,6 +78,13 @@ class MultiImageGenerationTest {
         entityManager.clear();
         var saved = records.findById(id).orElseThrow();
         assertThat(saved.getSourceImagePaths()).hasSize(2);
+        assertThat(saved.getModel()).isEqualTo("gpt-image-2.5-sunburst");
+        org.mockito.Mockito.verify(executor).runGeneration(
+                org.mockito.ArgumentMatchers.eq(id), org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.isNull(), org.mockito.ArgumentMatchers.eq(owner.getId()),
+                org.mockito.ArgumentMatchers.eq("combine"), org.mockito.ArgumentMatchers.eq("img2img"),
+                org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.eq("gpt-image-2.5-sunburst"));
         assertThat(saved.getSourceImagePath()).isEqualTo(saved.getSourceImagePaths().get(0));
         var chat = Map.of("conversations", List.of(Map.of(
                 "clientId", "multi-chat", "type", "img2img", "title", "combine",
@@ -85,15 +92,22 @@ class MultiImageGenerationTest {
                 "messages", List.of(
                     Map.of("clientId", "input", "role", "user", "content", "combine", "createdAt", System.currentTimeMillis()),
                     Map.of("clientId", message, "role", "assistant", "recordId", id, "createdAt", System.currentTimeMillis() + 1)))));
-        mvc.perform(post("/api/chat/sync").header("Authorization", "Bearer " + token)
-                .contentType("application/json").content(json.writeValueAsString(chat)))
+        var created = mvc.perform(post("/api/chat/conversations").header("Authorization", "Bearer " + token)
+                .contentType("application/json").content("{\"type\":\"img2img\",\"title\":\"combine\"}"))
+                .andExpect(status().isOk()).andReturn();
+        String conversationId = json.readTree(created.getResponse().getContentAsString()).path("data").path("clientId").asText();
+        var conversation = json.valueToTree(chat).path("conversations").get(0);
+        mvc.perform(post("/api/chat/conversations/" + conversationId + "/messages")
+                .header("Authorization", "Bearer " + token)
+                .contentType("application/json").content(json.writeValueAsString(conversation)))
                 .andExpect(jsonPath("$.code").value(200));
         mvc.perform(get("/api/chat/sync").header("Authorization", "Bearer " + token))
                 .andExpect(jsonPath("$.data.conversations[0].messages[1].recordSourceImagePaths.length()").value(2));
         mvc.perform(multipart("/api/user/generate").file(file("sourceImages")).file(file("sourceImages"))
-                .param("prompt", "combine").param("clientMessageId", message)
+                .param("prompt", "combine").param("clientMessageId", message).param("model", "gpt-image-2.5-flare")
                 .header("Authorization", "Bearer " + token))
-                .andExpect(jsonPath("$.data.id").value(id));
+                .andExpect(jsonPath("$.data.id").value(id))
+                .andExpect(jsonPath("$.data.model").value("gpt-image-2.5-sunburst"));
         assertThat(users.findById(owner.getId()).orElseThrow().getUsedCredits()).isEqualTo(20);
         String other = auth.createUserSession(user()).getToken();
         mvc.perform(get("/api/user/generate/" + id).header("Authorization", "Bearer " + other))
@@ -149,11 +163,35 @@ class MultiImageGenerationTest {
         String token = auth.createUserSession(user()).getToken();
         String image = "iVBORwE=";
         for (var payload : List.of(
-                Map.of("prompt", "combine", "type", "img2img", "sourceImages", List.of(image, image)),
+                Map.of("prompt", "combine", "type", "img2img", "sourceImages", List.of(image, image), "model", "gpt-image-2.5-flare"),
                 Map.of("prompt", "edit", "type", "img2img", "sourceImage", image))) {
             mvc.perform(post("/api/user/generate").contentType("application/json")
                     .header("Authorization", "Bearer " + token).content(json.writeValueAsString(payload)))
-                    .andExpect(jsonPath("$.code").value(200));
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data.model").value(payload.containsKey("model") ? payload.get("model") : "gpt-image-2"));
         }
+    }
+    @Test
+    void invalidModelsDoNotChargeAndCatalogRequiresAuthentication() throws Exception {
+        var owner = user(); String token = auth.createUserSession(owner).getToken();
+        long before = records.count();
+        mvc.perform(post("/api/user/generate").contentType("application/json")
+                .header("Authorization", "Bearer " + token)
+                .content(json.writeValueAsString(Map.of("prompt", "test", "type", "img2img", "sourceImage", "invalid", "model", "gpt-image-evil"))))
+                .andExpect(jsonPath("$.code").value(400));
+        mvc.perform(multipart("/api/user/generate").file(file("sourceImage"))
+                .param("prompt", "test").param("model", "gpt-image-evil")
+                .header("Authorization", "Bearer " + token)).andExpect(jsonPath("$.code").value(400));
+        assertThat(records.count()).isEqualTo(before);
+        assertThat(users.findById(owner.getId()).orElseThrow().getUsedCredits()).isZero();
+        mvc.perform(get("/api/user/image-models")).andExpect(jsonPath("$.code").value(401));
+        mvc.perform(get("/api/user/image-models").header("Authorization", "Bearer " + token))
+                .andExpect(jsonPath("$.data.length()").value(3))
+                .andExpect(jsonPath("$.data[1].id").value("gpt-image-2.5-flare"));
+        mvc.perform(get("/api/user/image-models").param("keyCode", keys.createKey(100).getKeyCode()))
+                .andExpect(jsonPath("$.code").value(200));
+        mvc.perform(post("/api/user/generate").contentType("application/json")
+                .header("Authorization", "Bearer " + token).content(json.writeValueAsString(Map.of("prompt", "legacy"))))
+                .andExpect(jsonPath("$.data.model").value("gpt-image-2"));
     }
 }

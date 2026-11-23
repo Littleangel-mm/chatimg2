@@ -130,6 +130,11 @@ class ChatHistoryServiceTest {
         when(messageRepository.findByConversationId(31)).thenReturn(List.of(existing));
 
         ChatMessageDto completed = messageDto("assistant-1", "completed", 92, "sources/user/reference.png");
+        GenerationRecord owned = new GenerationRecord();
+        owned.setId(92);
+        owned.setUserId(7);
+        owned.setClientMessageId("assistant-1");
+        when(generationRecordRepository.findById(92)).thenReturn(Optional.of(owned));
         ReflectionTestUtils.invokeMethod(chatHistoryService, "upsertMessages", 31, List.of(completed), 7);
 
         assertEquals("completed", existing.getIntent());
@@ -153,6 +158,39 @@ class ChatHistoryServiceTest {
         assertEquals("completed", existing.getIntent());
         assertEquals("这是模型实际返回的答案", existing.getContent());
         assertEquals(metadata, existing.getMetadata());
+    }
+
+    @Test
+    void syncCannotOverwriteServerOwnedAssistantInputImagesOrRole() {
+        ChatMessage existing = message("user-image", "assistant", null, null);
+        existing.setRole("user");
+        existing.setContent("original input");
+        String metadata = "{\"kind\":\"prompt_assistant\",\"sourceImages\":[\"/img/assistant/7/original.png\"]}";
+        existing.setMetadata(metadata);
+        existing.setSourceImageUrl("/img/assistant/7/original.png");
+        when(messageRepository.findByConversationId(31)).thenReturn(List.of(existing));
+        ChatMessageDto stale = messageDto("user-image", "assistant", null, "/img/assistant/8/forged.png");
+        stale.setRole("assistant");
+        stale.setContent("stale input");
+        stale.setMetadata("{\"kind\":\"prompt_assistant\",\"sourceImages\":[\"/img/assistant/8/forged.png\"]}");
+        ReflectionTestUtils.invokeMethod(chatHistoryService, "upsertMessages", 31, List.of(stale), 7);
+        assertEquals(metadata, existing.getMetadata());
+        assertEquals("user", existing.getRole());
+        assertEquals("original input", existing.getContent());
+        assertEquals("/img/assistant/7/original.png", existing.getSourceImageUrl());
+    }
+
+    @Test
+    void syncCannotCreateTrustedImageReferences() {
+        when(messageRepository.findByConversationId(31)).thenReturn(List.of());
+        ChatMessageDto forged = messageDto("forged", "assistant", null, null);
+        forged.setRole("user");
+        forged.setMetadata("{\"kind\":\"prompt_assistant\",\"sourceImages\":[\"/img/assistant/8/forged.png\"]}");
+        ReflectionTestUtils.invokeMethod(chatHistoryService, "upsertMessages", 31, List.of(forged), 7);
+        verify(messageRepository).saveAll(org.mockito.ArgumentMatchers.argThat(items -> {
+            ChatMessage saved = items.iterator().next();
+            return !saved.getMetadata().contains("sourceImages") && !saved.getMetadata().contains("prompt_assistant");
+        }));
     }
 
     @Test
@@ -183,6 +221,7 @@ class ChatHistoryServiceTest {
     }
 
     @Test
+    @org.mockito.junit.jupiter.MockitoSettings(strictness = org.mockito.quality.Strictness.LENIENT)
     void staleDeviceCannotOverwriteNewerConversationMetadata() {
         UserAccount user = user(7, "user@qq.com");
         ChatConversation existing = conversation(31, 7, "client-1");
@@ -210,7 +249,10 @@ class ChatHistoryServiceTest {
                 .thenReturn(List.of());
         when(authService.normalizeEmail("user@qq.com")).thenReturn("user@qq.com");
 
-        chatHistoryService.sync(user, request);
+        var error = org.junit.jupiter.api.Assertions.assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> chatHistoryService.sync(user, request));
+        assertEquals(410, error.getStatusCode().value());
+        org.mockito.Mockito.verifyNoInteractions(messageRepository);
 
         assertEquals("new title", existing.getTitle());
         assertEquals("img2img", existing.getConversationType());
@@ -225,6 +267,7 @@ class ChatHistoryServiceTest {
         ChatMessage message = message("assistant-1", GenerationState.PROCESSING, 99, null);
         GenerationRecord record = new GenerationRecord();
         record.setId(99);
+        record.setUserId(7);
         record.setStatus(GenerationState.COMPLETED);
         record.setRemoteImageUrl("https://cdn.example/signed-result");
         record.setTaskCode("TASK-99");
@@ -441,11 +484,72 @@ class ChatHistoryServiceTest {
                 .thenReturn(List.of());
         when(conversationRepository.findDeletedClientIdsByUserId(7))
                 .thenReturn(List.of(deleted.getClientId()));
-
         var response = chatHistoryService.load(user);
-
         assertEquals(List.of("deleted-client"), response.getDeletedClientIds());
         assertTrue(response.getConversations().isEmpty());
+    }
+
+    @Test
+    void createUsesServerUuidAndUserLock() {
+        var user = user(7, "user@qq.com");
+        when(userRepository.findByIdForUpdate(7)).thenReturn(Optional.of(user));
+        var request = new com.example.chatimg2.dto.ChatConversationRequest();
+        request.setType("prompt_assistant");
+        var created = chatHistoryService.create(user, request);
+        assertNotNull(java.util.UUID.fromString(created.getClientId()));
+        assertEquals("prompt_assistant", created.getType());
+        var order = org.mockito.Mockito.inOrder(userRepository, conversationRepository);
+        order.verify(userRepository).findByIdForUpdate(7);
+        order.verify(conversationRepository).findAllByUserIdAndClientId(7, created.getClientId());
+        order.verify(conversationRepository).save(org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
+    void duplicateCreateKeyReusesExistingWithoutWriting() {
+        var user = user(7, "user@qq.com");
+        when(userRepository.findByIdForUpdate(7)).thenReturn(Optional.of(user));
+        var request = new com.example.chatimg2.dto.ChatConversationRequest();
+        request.setType("text2img");
+        request.setClientRequestId("retry-1");
+        String id = java.util.UUID.nameUUIDFromBytes("chat-create:7:retry-1".getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+        var existing = conversation(31, 7, id);
+        when(conversationRepository.findAllByUserIdAndClientId(7, id)).thenReturn(List.of(existing));
+        when(conversationRepository.findByUserIdAndDeletedAtIsNullOrderByUpdatedAtDesc(7)).thenReturn(List.of(existing));
+        assertEquals(id, chatHistoryService.create(user, request).getClientId());
+        verify(conversationRepository, never()).save(org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
+    void createKeyCannotReviveTombstone() {
+        var user = user(7, "user@qq.com");
+        when(userRepository.findByIdForUpdate(7)).thenReturn(Optional.of(user));
+        var request = new com.example.chatimg2.dto.ChatConversationRequest();
+        request.setType("text2img");
+        request.setClientRequestId("retry-1");
+        var deleted = conversation(31, 7, "deleted");
+        deleted.setDeletedAt(LocalDateTime.now());
+        when(conversationRepository.findAllByUserIdAndClientId(org.mockito.ArgumentMatchers.eq(7), org.mockito.ArgumentMatchers.anyString()))
+                .thenReturn(List.of(deleted));
+        var error = org.junit.jupiter.api.Assertions.assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> chatHistoryService.create(user, request));
+        assertEquals(410, error.getStatusCode().value());
+        verify(conversationRepository, never()).save(org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
+    void unknownOrDeletedConversationRejectsMessageAndPatchWithoutWriting() {
+        var user = user(7, "user@qq.com");
+        when(userRepository.findByIdForUpdate(7)).thenReturn(Optional.of(user));
+        var body = new ChatConversationDto();
+        org.junit.jupiter.api.Assertions.assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> chatHistoryService.messages(user, "unknown", body));
+        when(conversationRepository.findDeletedClientIdsByUserId(7)).thenReturn(List.of("deleted"));
+        org.junit.jupiter.api.Assertions.assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> chatHistoryService.messages(user, "deleted", body));
+        org.junit.jupiter.api.Assertions.assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> chatHistoryService.update(user, "deleted", new com.example.chatimg2.dto.ChatConversationRequest()));
+        org.mockito.Mockito.verifyNoInteractions(messageRepository);
+        verify(conversationRepository, never()).save(org.mockito.ArgumentMatchers.any());
     }
 
     private UserAccount user(int id, String email) {

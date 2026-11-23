@@ -3,6 +3,8 @@ package com.example.chatimg2.controller;
 import com.example.chatimg2.dto.ApiResponse;
 import com.example.chatimg2.dto.AssistantChatRequest;
 import com.example.chatimg2.dto.AssistantChatResponse;
+import com.example.chatimg2.dto.ChatConversationDto;
+import com.example.chatimg2.dto.ChatConversationRequest;
 import com.example.chatimg2.dto.ChatSyncRequest;
 import com.example.chatimg2.dto.ChatSyncResponse;
 import com.example.chatimg2.service.AuthPrincipal;
@@ -35,6 +37,29 @@ public class ChatController {
                                               HttpServletRequest request) {
         AuthPrincipal principal = authService.requireUser(request);
         return ApiResponse.success(chatHistoryService.sync(principal.user(), syncRequest));
+    }
+
+    @PostMapping("/conversations")
+    public ApiResponse<ChatConversationDto> createConversation(@RequestBody ChatConversationRequest body,
+                                                               HttpServletRequest request) {
+        AuthPrincipal principal = authService.requireUser(request);
+        return ApiResponse.success(chatHistoryService.create(principal.user(), body));
+    }
+
+    @PatchMapping("/conversations/{clientId}")
+    public ApiResponse<ChatSyncResponse> updateConversation(@PathVariable String clientId,
+                                                           @RequestBody ChatConversationRequest body,
+                                                           HttpServletRequest request) {
+        AuthPrincipal principal = authService.requireUser(request);
+        return ApiResponse.success(chatHistoryService.update(principal.user(), clientId, body));
+    }
+
+    @PostMapping("/conversations/{clientId}/messages")
+    public ApiResponse<ChatSyncResponse> saveMessages(@PathVariable String clientId,
+                                                     @RequestBody ChatConversationDto body,
+                                                     HttpServletRequest request) {
+        AuthPrincipal principal = authService.requireUser(request);
+        return ApiResponse.success(chatHistoryService.messages(principal.user(), clientId, body));
     }
 
     @DeleteMapping("/conversations/{clientId}")

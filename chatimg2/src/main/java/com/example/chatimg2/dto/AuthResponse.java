@@ -14,4 +14,10 @@ public class AuthResponse {
     private Integer totalCredits;
     private Integer usedCredits;
     private Integer remainingCredits;
+    private String avatarPath;
+
+    public AuthResponse(String token, Integer id, String email, String username, String role,
+                        Integer totalCredits, Integer usedCredits, Integer remainingCredits) {
+        this(token, id, email, username, role, totalCredits, usedCredits, remainingCredits, null);
+    }
 }

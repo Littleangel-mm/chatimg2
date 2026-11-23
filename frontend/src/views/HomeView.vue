@@ -13,11 +13,10 @@ const userStore = useUserStore()
 const convStore = useConversationsStore()
 const mobileSidebar = ref(false)
 
-onMounted(() => {
-  if (userStore.keyCode) {
-    convStore.bindKeyCode(userStore.keyCode)
-  }
-  convStore.activateGenerationArea('image')
+onMounted(async () => {
+  await userStore.initSession()
+  const loaded = await convStore.loadRemote()
+  if (loaded) await convStore.activateGenerationArea('image', { createIfMissing: false })
 })
 </script>
 
@@ -34,6 +33,7 @@ onMounted(() => {
       <ChatSidebar @close-mobile="mobileSidebar = false" />
     </div>
 
+    <div v-if="convStore.lastError" class="store-error" role="alert">{{ convStore.lastError }}<button type="button" @click="convStore.lastError = ''">关闭</button></div>
     <ChatMain @open-sidebar="mobileSidebar = true" />
     <KeyModal />
   </div>
@@ -65,6 +65,9 @@ onMounted(() => {
   overflow: hidden;
   background: var(--bg);
 }
+
+.store-error { position: fixed; top: 16px; left: 50%; transform: translateX(-50%); z-index: 300; display: flex; gap: 12px; align-items: center; max-width: min(90vw, 640px); padding: 10px 14px; border: 1px solid #e8a2a2; border-radius: 8px; background: #fff3f3; color: #a33; box-shadow: 0 4px 16px rgba(0,0,0,.12); }
+.store-error button { border: 0; background: transparent; color: inherit; cursor: pointer; }
 
 .chat-layout {
   display: flex;

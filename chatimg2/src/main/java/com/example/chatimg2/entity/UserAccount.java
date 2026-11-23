@@ -21,6 +21,9 @@ public class UserAccount {
     @Column(length = 80)
     private String username;
 
+    @Column(name = "avatar_path", length = 500)
+    private String avatarPath;
+
     @Column(name = "password_hash", length = 255)
     @JsonIgnore
     private String passwordHash;
@@ -36,6 +39,10 @@ public class UserAccount {
 
     @Column(name = "used_credits", nullable = false)
     private Integer usedCredits = 0;
+
+    // Allowance already consumed on keys that have since been removed.
+    @Column(name = "credit_carryover", nullable = false)
+    private Integer creditCarryover = 0;
 
     @Column(name = "created_at")
     private LocalDateTime createdAt;

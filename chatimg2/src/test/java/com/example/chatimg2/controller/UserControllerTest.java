@@ -42,7 +42,7 @@ class UserControllerTest {
         when(authService.current(request)).thenReturn(Optional.of(new AuthPrincipal("USER", user, null)));
         when(generationService.submitGenerationForUserUpload(
                 eq(user), eq("edit this image"), eq("img2img"),
-                argThat(bytes -> Arrays.equals(bytes, jpeg)), eq("message-1")))
+                argThat(bytes -> Arrays.equals(bytes, jpeg)), eq("message-1"), org.mockito.ArgumentMatchers.isNull()))
                 .thenReturn(record);
 
         ApiResponse<GenerationRecord> response = controller.generateMultipart(
@@ -52,6 +52,6 @@ class UserControllerTest {
         assertThat(response.getData()).isSameAs(record);
         verify(generationService).submitGenerationForUserUpload(
                 eq(user), eq("edit this image"), eq("img2img"),
-                argThat(bytes -> Arrays.equals(bytes, jpeg)), eq("message-1"));
+                argThat(bytes -> Arrays.equals(bytes, jpeg)), eq("message-1"), org.mockito.ArgumentMatchers.isNull());
     }
 }

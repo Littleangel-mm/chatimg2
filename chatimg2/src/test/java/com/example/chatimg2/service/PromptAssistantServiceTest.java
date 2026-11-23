@@ -8,7 +8,10 @@ import com.example.chatimg2.repository.ChatConversationRepository;
 import com.example.chatimg2.repository.ChatMessageRepository;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.sun.net.httpserver.HttpServer;
+import okhttp3.mockwebserver.MockWebServer;
+import okhttp3.mockwebserver.MockResponse;
+import okhttp3.mockwebserver.RecordedRequest;
+import okhttp3.mockwebserver.Dispatcher;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -35,28 +38,48 @@ class PromptAssistantServiceTest {
     private final ChatConversationRepository conversations = mock(ChatConversationRepository.class);
     private final ChatMessageRepository messageRepository = mock(ChatMessageRepository.class);
     private PromptAssistantService service;
-    private HttpServer server;
+    private MockWebServer server;
+    private String answer;
     private JsonNode submitted;
     private int upstreamStatus = 200;
+    private Runnable upstreamHook = () -> {};
+    private String finishReason = "stop";
+    private String reasoning = "";
+    private int transientFailures = 0;
+    private boolean firstBlank = false;
     private UserAccount user;
+    @org.junit.jupiter.api.io.TempDir java.nio.file.Path imageDirectory;
 
     @BeforeEach
     void setUp() throws Exception {
-        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.createContext("/chat/completions", exchange -> {
-            calls.incrementAndGet();
-            submitted = mapper.readTree(exchange.getRequestBody());
-            String answer = mapper.writeValueAsString(java.util.Map.of(
-                    "reply", "可以，保留人物并把背景改为海边。", "prompt", "Same person on a beach",
-                    "negativePrompt", "blur", "questions", List.of(), "suggestions", List.of()));
-            byte[] body = mapper.writeValueAsBytes(java.util.Map.of("choices", List.of(
-                    java.util.Map.of("message", java.util.Map.of("content", answer)))));
-            exchange.sendResponseHeaders(upstreamStatus, body.length);
-            try (var output = exchange.getResponseBody()) { output.write(body); }
+        server = new MockWebServer();
+        answer = mapper.writeValueAsString(java.util.Map.of(
+                "reply", "可以，保留人物并把背景改为海边。", "prompt", "Same person on a beach",
+                "negativePrompt", "blur", "questions", List.of(), "suggestions", List.of()));
+        server.setDispatcher(new Dispatcher() {
+            @Override public MockResponse dispatch(RecordedRequest request) {
+                try {
+                    calls.incrementAndGet();
+                    submitted = mapper.readTree(request.getBody().readUtf8());
+                    upstreamHook.run();
+                    String content = firstBlank && calls.get() == 1 ? "   " : answer;
+                    String body = mapper.writeValueAsString(java.util.Map.of("choices", List.of(
+                            java.util.Map.of("finish_reason", finishReason, "message", java.util.Map.of("content", content, "reasoning_content", reasoning)))));
+                    return new MockResponse().setResponseCode(calls.get() <= transientFailures ? 503 : upstreamStatus).setBody(body);
+                } catch (Exception e) { throw new IllegalStateException(e); }
+            }
         });
         server.start();
-        service = new PromptAssistantService(conversations, messageRepository);
-        ReflectionTestUtils.setField(service, "baseUrl", "http://127.0.0.1:" + server.getAddress().getPort());
+        com.example.chatimg2.config.ImageStorageConfig storage = mock(com.example.chatimg2.config.ImageStorageConfig.class);
+        when(storage.getBackupDir()).thenReturn(imageDirectory);
+        var history = mock(ChatHistoryService.class);
+        var transactions = mock(org.springframework.transaction.PlatformTransactionManager.class);
+        when(transactions.getTransaction(any())).thenReturn(new org.springframework.transaction.support.SimpleTransactionStatus());
+        when(history.requireConversation(any(), any())).thenAnswer(invocation -> conversations
+                .findFirstByUserIdAndClientIdAndDeletedAtIsNull(7, invocation.getArgument(1)).orElseThrow(() -> new ResponseStatusException(org.springframework.http.HttpStatus.NOT_FOUND)));
+        service = new PromptAssistantService(conversations, messageRepository, new AssistantImageService(storage), history, transactions);
+        ReflectionTestUtils.setField(service, "visionModel", "deepseek-flash");
+        ReflectionTestUtils.setField(service, "baseUrl", "http://127.0.0.1:" + server.getPort());
         ReflectionTestUtils.setField(service, "apiKey", "test-key");
         ReflectionTestUtils.setField(service, "model", "deepseek-chat");
         ReflectionTestUtils.setField(service, "connectTimeoutMs", 1000L);
@@ -82,7 +105,120 @@ class PromptAssistantServiceTest {
     }
 
     @AfterEach
-    void tearDown() { server.stop(0); }
+    void tearDown() throws Exception { server.shutdown(); }
+
+    @Test
+    void naturalChatSupportsReplyOnlyAndPreservesMarkdown() throws Exception {
+        answer = mapper.writeValueAsString(java.util.Map.of("reply", "当然可以。\n\n**聊聊你的想法吧。**"));
+        AssistantChatRequest request = request("chat-only");
+        request.setMessage("我们聊聊天，不要生图，也不要提示词。");
+        var response = service.chat(user, request);
+        assertEquals("当然可以。\n\n**聊聊你的想法吧。**", response.getReply());
+        assertEquals("", response.getPrompt());
+        assertEquals("", response.getNegativePrompt());
+        assertTrue(response.getQuestions().isEmpty());
+        assertTrue(response.getSuggestions().isEmpty());
+        assertEquals(response.getReply(), service.chat(user, request).getReply());
+        assertEquals(1, calls.get());
+        String system = submitted.path("messages").get(0).path("content").asText();
+        assertTrue(system.contains("优先尊重用户最新的意图"));
+        assertTrue(system.contains("只有用户明确请求生成或优化提示词"));
+        assertTrue(system.contains("不想生图"));
+        assertTrue(system.contains("不要默认反推生图提示词"));
+        assertTrue(system.contains("不要猜测人物身份或模型身份"));
+        assertEquals(4096, submitted.path("max_tokens").asInt());
+        assertFalse(submitted.has("response_format"));
+    }
+
+    @Test
+    void plainTextAndOrdinaryJsonRemainVisible() {
+        answer = "你好！很高兴和你聊天。";
+        assertEquals(answer, service.chat(user, request("hello")).getReply());
+        answer = "```json\n{\"status\":\"ok\",\"reply\":\"data\"}\n```";
+        assertEquals(answer, service.chat(user, request("json-code")).getReply());
+        answer = "[1, 2, 3]";
+        assertEquals(answer, service.chat(user, request("array")).getReply());
+    }
+
+    @Test
+    void fencedLegacyCardRemainsSupported() {
+        answer = "```json\n" + answer + "\n```";
+        assertEquals("Same person on a beach", service.chat(user, request("fenced")).getPrompt());
+    }
+
+    @Test
+    void blankThenSuccessDoesNotDuplicateMessages() {
+        firstBlank = true;
+        var request = request("blank-retry");
+        var result = service.chat(user, request);
+        assertEquals(2, calls.get());
+        assertEquals(2, messages.size());
+        assertEquals(result.getReply(), service.chat(user, request).getReply());
+        assertEquals(2, calls.get());
+    }
+
+    @Test
+    void consecutiveBlankAndReasoningOnlyFailAfterTwoRequests() {
+        answer = " ";
+        reasoning = "secret reasoning";
+        var error = assertThrows(ResponseStatusException.class, () -> service.chat(user, request("blank")));
+        assertTrue(error.getReason().contains("为空"));
+        assertEquals(2, calls.get());
+        assertFalse(messages.get(1).getContent().contains(reasoning));
+    }
+
+    @Test
+    void finishReasonsAndAuthenticationAreNotRetried() {
+        finishReason = "length";
+        answer = "{\"reply\":\"truncated";
+        assertTrue(assertThrows(ResponseStatusException.class, () -> service.chat(user, request("length"))).getReason().contains("长度"));
+        assertEquals(1, calls.get());
+        finishReason = "content_filter";
+        assertTrue(assertThrows(ResponseStatusException.class, () -> service.chat(user, request("filter"))).getReason().contains("过滤"));
+        assertEquals(2, calls.get());
+        upstreamStatus = 401;
+        assertThrows(ResponseStatusException.class, () -> service.chat(user, request("auth")));
+        assertEquals(3, calls.get());
+    }
+
+    @Test
+    void malformedEnvelopeIsFormatError() {
+        answer = "{\"reply\":\"unfinished";
+        var error = assertThrows(ResponseStatusException.class, () -> service.chat(user, request("malformed")));
+        assertTrue(error.getReason().contains("格式"));
+        assertEquals(1, calls.get());
+    }
+
+    @Test
+    void temporaryServiceFailureRetriesOnce() {
+        transientFailures = 1;
+        assertEquals("Same person on a beach", service.chat(user, request("temporary")).getPrompt());
+        assertEquals(2, calls.get());
+        assertEquals(2, messages.size());
+    }
+
+    @Test
+    void explicitPromptRequestRetainsLegacyFields() {
+        AssistantChatRequest request = request("prompt-request");
+        request.setMessage("请生成海边人像提示词");
+        var response = service.chat(user, request);
+        assertEquals("Same person on a beach", response.getPrompt());
+        assertEquals("blur", response.getNegativePrompt());
+        assertTrue(response.getQuestions().isEmpty());
+    }
+
+    @Test
+    void configuredOutputLimitIsBounded() {
+        ReflectionTestUtils.setField(service, "maxOutputTokens", 9000);
+        service.chat(user, request("limit-high"));
+        assertEquals(8192, submitted.path("max_tokens").asInt());
+        ReflectionTestUtils.setField(service, "maxOutputTokens", 100);
+        service.chat(user, request("limit-low"));
+        assertEquals(256, submitted.path("max_tokens").asInt());
+        ReflectionTestUtils.setField(service, "maxOutputTokens", 3000);
+        service.chat(user, request("limit-configured"));
+        assertEquals(3000, submitted.path("max_tokens").asInt());
+    }
 
     @Test
     void pendingPlaceholderMustCallProviderAndUpdateTheSameReply() {
@@ -205,6 +341,105 @@ class PromptAssistantServiceTest {
         assertEquals("completed", messages.get(messages.size() - 1).getIntent());
         System.out.println("DeepSeek live Java verification: completed reply received and saved");
     }
+
+    private static final String PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=";
+
+    @Test
+    void imagesArePersistedAndSentAsInlineVisionContent() throws Exception {
+        AssistantChatRequest request = request("image-1");
+        request.setMessage("");
+        request.setSourceImages(List.of(PNG, PNG));
+        service.chat(user, request);
+        assertEquals("deepseek-flash", submitted.path("model").asText());
+        JsonNode content = submitted.path("messages").get(1).path("content");
+        assertEquals(3, content.size());
+        assertEquals("text", content.get(0).path("type").asText());
+        assertEquals("请分析这些参考图片。", content.get(0).path("text").asText());
+        assertEquals(PNG, content.get(1).path("image_url").path("url").asText());
+        ChatMessage stored = messages.get(0);
+        JsonNode metadata = mapper.readTree(stored.getMetadata());
+        assertEquals("prompt_assistant", metadata.path("kind").asText());
+        assertEquals(2, metadata.path("sourceImages").size());
+        assertTrue(stored.getSourceImageUrl().startsWith("/img/assistant/7/"));
+        assertEquals(stored.getSourceImageUrl(), metadata.path("sourceImages").get(0).asText());
+        assertFalse(stored.getMetadata().contains("base64"));
+        try (var files = java.nio.file.Files.list(imageDirectory.resolve("assistant/7"))) {
+            assertEquals(2, files.count());
+        }
+        service.chat(user, request);
+        assertEquals(1, calls.get());
+    }
+
+    @Test
+    void failedTurnCanRetryFromPersistedImagesWithoutUploadingAgain() {
+        AssistantChatRequest request = request("image-failed");
+        request.setSourceImages(List.of(PNG));
+        upstreamStatus = 503;
+        assertThrows(ResponseStatusException.class, () -> service.chat(user, request));
+        String original = messages.get(0).getMetadata();
+        request.setSourceImages(null);
+        request.setMessage(null);
+        upstreamStatus = 200;
+        service.chat(user, request);
+        assertEquals(original, messages.get(0).getMetadata());
+        assertEquals("deepseek-flash", submitted.path("model").asText());
+        assertEquals(PNG, submitted.path("messages").get(1).path("content").get(1).path("image_url").path("url").asText());
+        assertEquals(2, messages.size());
+    }
+
+    @Test
+    void nextTextTurnReusesHistoricalImagesAndVisionModel() {
+        AssistantChatRequest first = request("image-first");
+        first.setSourceImages(List.of(PNG));
+        service.chat(user, first);
+        service.chat(user, request("next-text"));
+        assertEquals("deepseek-flash", submitted.path("model").asText());
+        assertEquals(PNG, submitted.path("messages").get(1).path("content").get(1).path("image_url").path("url").asText());
+        assertTrue(submitted.path("messages").get(3).path("content").isTextual());
+    }
+
+    @Test
+    void plainTextStillUsesOriginalModel() {
+        service.chat(user, request("text"));
+        assertEquals("deepseek-chat", submitted.path("model").asText());
+        assertTrue(submitted.path("messages").get(1).path("content").isTextual());
+    }
+
+    @Test
+    void crossUserOrExternalHistoricalImageReferencesAreNeverFetched() {
+        for (String source : List.of("/img/assistant/8/00000000-0000-0000-0000-000000000000.png", "https://localhost/private", "/img/assistant/7/../8/secret.png")) {
+            messages.clear();
+            ChatMessage history = add("foreign", "user", "参考图片", "assistant");
+            history.setMetadata(mapper.valueToTree(java.util.Map.of("kind", "prompt_assistant", "sourceImages", List.of(source))).toString());
+            assertThrows(ResponseStatusException.class, () -> service.chat(user, request("current")));
+        }
+        assertEquals(0, calls.get());
+    }
+
+    @Test
+    void deletionDuringProviderCallDoesNotReviveOrTouchConversation() {
+        ChatConversation conversation = conversations.findFirstByUserIdAndClientIdAndDeletedAtIsNull(7, "conversation-1").orElseThrow();
+        LocalDateTime deletionTime = LocalDateTime.now().minusMinutes(1);
+        upstreamHook = () -> {
+            conversation.setDeletedAt(deletionTime);
+            conversation.setUpdatedAt(deletionTime);
+        };
+        service.chat(user, request("late-reply"));
+        assertEquals(deletionTime, conversation.getDeletedAt());
+        assertEquals(deletionTime, conversation.getUpdatedAt());
+        verify(conversations, times(1)).save(any());
+        assertEquals("completed", messages.get(1).getIntent());
+    }
+
+    @Test
+    void unknownConversationCannotBeCreatedByAssistant() {
+        when(conversations.findFirstByUserIdAndClientIdAndDeletedAtIsNull(7, "conversation-1")).thenReturn(Optional.empty());
+        assertThrows(ResponseStatusException.class, () -> service.chat(user, request("unknown")));
+        verify(conversations, never()).save(any());
+        verify(messageRepository, never()).save(any());
+        assertEquals(0, calls.get());
+    }
+
 
     private AssistantChatRequest request(String id) {
         AssistantChatRequest request = new AssistantChatRequest();

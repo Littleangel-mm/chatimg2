@@ -1,5 +1,5 @@
 <script setup>
-import { onBeforeUnmount, watch } from 'vue'
+import { onBeforeUnmount, ref, watch } from 'vue'
 
 const props = defineProps({
   src: { type: String, default: '' },
@@ -7,6 +7,19 @@ const props = defineProps({
 })
 
 const emit = defineEmits(['close'])
+const zoom = ref(1)
+const imageEl = ref(null)
+const imageSize = ref({ width: 0, height: 0 })
+
+function measureImage() {
+  if (zoom.value !== 1 || !imageEl.value) return
+  imageSize.value = { width: imageEl.value.clientWidth, height: imageEl.value.clientHeight }
+}
+
+function changeZoom(delta) {
+  if (zoom.value === 1) measureImage()
+  zoom.value = Math.max(1, Math.min(5, Math.round((zoom.value + delta) * 100) / 100))
+}
 
 function close() {
   emit('close')
@@ -19,6 +32,8 @@ function onKeydown(event) {
 watch(
   () => props.src,
   (src) => {
+    zoom.value = 1
+    imageSize.value = { width: 0, height: 0 }
     document.body.style.overflow = src ? 'hidden' : ''
     if (src) {
       window.addEventListener('keydown', onKeydown)
@@ -48,7 +63,17 @@ onBeforeUnmount(() => {
         <button class="image-lightbox-close" type="button" aria-label="关闭图片预览" @click.stop="close">
           &times;
         </button>
-        <img :src="src" :alt="alt" @click.stop />
+        <div class="image-lightbox-tools" @click.stop>
+          <button type="button" aria-label="缩小图片" :disabled="zoom <= 1" @click="changeZoom(-0.5)">−</button>
+          <button type="button" aria-label="重置缩放" @click="zoom = 1">{{ Math.round(zoom * 100) }}%</button>
+          <button type="button" aria-label="放大图片" :disabled="zoom >= 5" @click="changeZoom(0.5)">+</button>
+          <a :href="src" target="_blank" rel="noopener noreferrer">查看原图</a>
+        </div>
+        <div class="image-lightbox-viewport" @wheel.ctrl.prevent="changeZoom($event.deltaY < 0 ? 0.25 : -0.25)">
+          <img ref="imageEl" :src="src" :alt="alt"
+            :style="zoom > 1 ? { width: imageSize.width * zoom + 'px', height: imageSize.height * zoom + 'px', maxWidth: 'none', maxHeight: 'none' } : {}"
+            @load="measureImage" @click.stop @dblclick.stop="zoom > 1 ? zoom = 1 : changeZoom(1)" />
+        </div>
       </div>
     </Transition>
   </Teleport>
@@ -67,7 +92,38 @@ onBeforeUnmount(() => {
   backdrop-filter: blur(4px);
 }
 
+.image-lightbox-viewport {
+  width: 100%;
+  height: 100%;
+  overflow: auto;
+  display: flex;
+  align-items: safe center;
+  justify-content: safe center;
+}
+
+.image-lightbox-tools {
+  position: fixed;
+  z-index: 1;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #fff;
+}
+.image-lightbox-tools button, .image-lightbox-tools a {
+  padding: 7px 10px;
+  background: rgba(20, 16, 18, 0.8);
+  color: #fff;
+  border: 1px solid rgba(255, 255, 255, 0.36);
+  border-radius: 8px;
+  white-space: nowrap;
+}
+.image-lightbox-tools button:disabled { opacity: 0.4; }
+
 .image-lightbox img {
+  flex-shrink: 0;
   display: block;
   width: auto;
   height: auto;

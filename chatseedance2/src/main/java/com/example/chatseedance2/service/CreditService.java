@@ -48,7 +48,7 @@ public class CreditService {
     }
 
     private Integer distributeUsage(UserAccount user, List<ActivationKey> keys) {
-        int remainingUsage = Math.max(0, value(user.getUsedCredits()) - FREE_USER_CREDITS);
+        int remainingUsage = Math.max(0, value(user.getUsedCredits()) - FREE_USER_CREDITS - value(user.getCreditCarryover()));
         Integer chargedKeyId = null;
         for (ActivationKey key : keys) {
             int nextUsed = isActive(key)

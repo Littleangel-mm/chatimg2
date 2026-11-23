@@ -45,22 +45,36 @@ public class UserController {
             return ApiResponse.error(401, "密钥无效或已禁用");
         }
 
-        ActivationKey key = keyOpt.get();
-        Optional<AuthPrincipal> principal = authService.current(servletRequest);
-        if (principal.isPresent() && principal.get().isUser()) {
-            key = keyService.bindToUser(key, principal.get().user());
+        try {
+            ActivationKey key = keyOpt.get();
+            Optional<AuthPrincipal> principal = authService.current(servletRequest);
+            String authHeader = servletRequest.getHeader("Authorization");
+            if (principal.isEmpty() && authHeader != null && !authHeader.isBlank()) {
+                return ApiResponse.error(401, "登录已过期，请重新登录后激活密钥");
+            }
+            if (principal.isPresent() && !principal.get().isUser()) {
+                return ApiResponse.error(403, "请使用用户账号激活密钥");
+            }
+
+            Map<String, Object> data = new HashMap<>();
+            if (principal.isPresent()) {
+                var activation = keyService.bindToUserWithCredits(key, principal.get().user());
+                key = activation.key();
+                // Return the account snapshot from the same committed activation transaction.
+                data.put("accountCredits", activation.accountCredits());
+            }
+            // Preserve the key-level fields for existing clients and key-only sessions.
+            data.put("keyId", key.getId());
+            data.put("keyCode", key.getKeyCode());
+            data.put("totalCredits", key.getTotalCredits());
+            data.put("usedCredits", key.getUsedCredits());
+            data.put("remainingCredits", key.getRemainingCredits());
+            data.put("userId", key.getUserId());
+            data.put("userEmail", key.getUserEmail());
+            return ApiResponse.success("激活成功", data);
+        } catch (RuntimeException error) {
+            return requestError(error);
         }
-
-        Map<String, Object> data = new HashMap<>();
-        data.put("keyId", key.getId());
-        data.put("keyCode", key.getKeyCode());
-        data.put("totalCredits", key.getTotalCredits());
-        data.put("usedCredits", key.getUsedCredits());
-        data.put("remainingCredits", key.getRemainingCredits());
-        data.put("userId", key.getUserId());
-        data.put("userEmail", key.getUserEmail());
-
-        return ApiResponse.success("激活成功", data);
     }
 
     @PostMapping(value = "/generate", consumes = "application/json")
@@ -83,7 +97,7 @@ public class UserController {
                         request.getPrompt(),
                         request.getType(),
                         request.getSourceImages() != null ? request.getSourceImages() : (request.getSourceImage() == null ? List.of() : List.of(request.getSourceImage())),
-                        request.getClientMessageId());
+                        request.getClientMessageId(), request.getModel());
             } else {
                 if (request.getKeyCode() == null || request.getKeyCode().isBlank()) {
                     return ApiResponse.error(401, "请先登录或激活密钥");
@@ -93,7 +107,7 @@ public class UserController {
                         request.getPrompt(),
                         request.getType(),
                         request.getSourceImages() != null ? request.getSourceImages() : (request.getSourceImage() == null ? List.of() : List.of(request.getSourceImage())),
-                        request.getClientMessageId());
+                        request.getClientMessageId(), request.getModel());
             }
             return ApiResponse.success("任务已提交，正在生成中", record);
         } catch (RuntimeException e) {
@@ -104,7 +118,7 @@ public class UserController {
     public ApiResponse<GenerationRecord> generateMultipart(
             String keyCode, String prompt, String type, String clientMessageId,
             MultipartFile sourceImage, HttpServletRequest servletRequest) {
-        return generateMultipart(keyCode, prompt, type, clientMessageId, sourceImage, null, servletRequest);
+        return generateMultipart(keyCode, prompt, type, clientMessageId, sourceImage, null, null, servletRequest);
     }
 
     @PostMapping(value = "/generate", consumes = "multipart/form-data")
@@ -115,6 +129,7 @@ public class UserController {
             @RequestParam(required = false) String clientMessageId,
             @RequestPart(value = "sourceImage", required = false) MultipartFile sourceImage,
             @RequestPart(value = "sourceImages", required = false) List<MultipartFile> sourceImages,
+            @RequestParam(required = false) String model,
             HttpServletRequest servletRequest) {
         log.info("Image multipart submission received: requestId={}, clientMessageId={}, type={}, fileName={}, contentType={}, size={}",
                 servletRequest.getHeader("X-Request-ID"), clientMessageId, type,
@@ -145,18 +160,18 @@ public class UserController {
             if (principal.isPresent() && principal.get().isUser()) {
                 record = imageBytes.size() == 1
                         ? imageGenerationService.submitGenerationForUserUpload(
-                        principal.get().user(), prompt, type, imageBytes.get(0), clientMessageId)
+                        principal.get().user(), prompt, type, imageBytes.get(0), clientMessageId, model)
                         : imageGenerationService.submitGenerationForUserUploadMultiple(
-                        principal.get().user(), prompt, type, imageBytes, clientMessageId);
+                        principal.get().user(), prompt, type, imageBytes, clientMessageId, model);
             } else {
                 if (keyCode == null || keyCode.isBlank()) {
                     return ApiResponse.error(401, "请先登录或激活密钥");
                 }
                 record = imageBytes.size() == 1
                         ? imageGenerationService.submitGenerationUpload(
-                        keyCode, prompt, type, imageBytes.get(0), clientMessageId)
+                        keyCode, prompt, type, imageBytes.get(0), clientMessageId, model)
                         : imageGenerationService.submitGenerationUploadMultiple(
-                        keyCode, prompt, type, imageBytes, clientMessageId);
+                        keyCode, prompt, type, imageBytes, clientMessageId, model);
             }
             return ApiResponse.success("任务已提交，正在生成中", record);
         } catch (java.io.IOException e) {
@@ -262,6 +277,22 @@ public class UserController {
         }
     }
 
+    @GetMapping("/image-models")
+    public ApiResponse<List<com.example.chatimg2.service.ImageModelCatalog.ImageModel>> imageModels(
+            @RequestParam(required = false) String keyCode, HttpServletRequest request) {
+        try {
+            Optional<AuthPrincipal> principal = authService.current(request);
+            if (principal.isPresent() && !principal.get().isUser()) {
+                return ApiResponse.error(403, "请使用用户账号查看图片模型");
+            }
+            if (principal.isEmpty() && (keyCode == null || keyCode.isBlank() || keyService.activate(keyCode).isEmpty())) {
+                return ApiResponse.error(401, "请先登录或激活有效密钥");
+            }
+            return ApiResponse.success(com.example.chatimg2.service.ImageModelCatalog.models());
+        } catch (RuntimeException error) {
+            return requestError(error);
+        }
+    }
     private <T> ApiResponse<T> requestError(RuntimeException error) {
         if (error instanceof BusinessException businessError) {
             return ApiResponse.error(400, businessError.getUserMessage());

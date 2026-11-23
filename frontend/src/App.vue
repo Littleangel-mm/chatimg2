@@ -1,11 +1,11 @@
 <script setup>
-import { ref, onMounted, onUnmounted, computed } from 'vue'
+import { ref, onMounted, onUnmounted, computed, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useUserStore } from './stores/user'
 import { useConversationsStore } from './stores/conversations'
 import { useVideosStore } from './stores/videos'
 import AppHeader from './components/AppHeader.vue'
-import { prefetchOnIdle, prefetchRoute } from './utils/prefetch'
+import { prefetchRoute } from './utils/prefetch'
 
 const router = useRouter()
 const route = useRoute()
@@ -18,30 +18,51 @@ const showHeader = computed(() => route.path.startsWith('/admin'))
 
 let removeBefore = null
 let removeAfter = null
-let creditTimer = null
 let sharedStateTimer = null
 let sharedStateRefreshing = false
+let lastSharedRefresh = Date.now()
+let lastCreditRefresh = Date.now()
+let disposed = false
+
+function scheduleSharedRefresh() {
+  if (disposed) return
+  window.clearTimeout(sharedStateTimer)
+  const hasPending = conversationsStore.hasProcessingMessages || videosStore.processingTasks.length > 0
+  sharedStateTimer = window.setTimeout(refreshSharedState, hasPending ? 8000 : 60000)
+}
+
+watch(() => conversationsStore.hasProcessingMessages || videosStore.processingTasks.length > 0,
+  scheduleSharedRefresh)
 
 async function refreshSharedState() {
   const isGenerationRoute = route.name === 'home' || route.name === 'video'
-  if (sharedStateRefreshing || document.hidden || !isGenerationRoute || !userStore.isActivated) return
+  if (sharedStateRefreshing || document.hidden || !isGenerationRoute || !userStore.isActivated) {
+    scheduleSharedRefresh()
+    return
+  }
+  if (Date.now() - lastSharedRefresh < 5000) { scheduleSharedRefresh(); return }
   sharedStateRefreshing = true
+  lastSharedRefresh = Date.now()
   try {
     if (route.name === 'video') {
       await videosStore.refreshProcessing()
       conversationsStore.syncVideoTasks(videosStore.tasks)
     }
     await conversationsStore.loadRemote()
+    if (Date.now() - lastCreditRefresh >= 60000) {
+      lastCreditRefresh = Date.now()
+      await userStore.syncCreditsFromServer()
+    }
   } catch {
     /* The next interval or focus event retries transient failures. */
   } finally {
     sharedStateRefreshing = false
+    scheduleSharedRefresh()
   }
 }
 
 function onWindowFocus() {
   if (userStore.isActivated) {
-    userStore.syncCreditsFromServer()
     refreshSharedState()
   }
 }
@@ -51,17 +72,10 @@ function onVisibilityChange() {
 }
 
 onMounted(() => {
-  userStore.initSession()
-  prefetchOnIdle()
   window.addEventListener('focus', onWindowFocus)
   window.addEventListener('online', refreshSharedState)
   document.addEventListener('visibilitychange', onVisibilityChange)
-  creditTimer = window.setInterval(() => {
-    if (userStore.isActivated) {
-      userStore.syncCreditsFromServer()
-    }
-  }, 30000)
-  sharedStateTimer = window.setInterval(refreshSharedState, 4000)
+  scheduleSharedRefresh()
 
   removeBefore = router.beforeEach((to, from, next) => {
     if (to.path !== from.path) navigating.value = true
@@ -74,11 +88,11 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  disposed = true
   window.removeEventListener('focus', onWindowFocus)
   window.removeEventListener('online', refreshSharedState)
   document.removeEventListener('visibilitychange', onVisibilityChange)
-  if (creditTimer) window.clearInterval(creditTimer)
-  if (sharedStateTimer) window.clearInterval(sharedStateTimer)
+  if (sharedStateTimer) window.clearTimeout(sharedStateTimer)
   removeBefore?.()
   removeAfter?.()
 })

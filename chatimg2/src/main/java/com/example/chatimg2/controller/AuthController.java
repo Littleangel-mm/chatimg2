@@ -112,7 +112,9 @@ public class AuthController {
         }
         AuthPrincipal p = principal.get();
         if (p.isUser()) {
-            UserAccount user = keyService.syncUserCredits(p.user());
+            // Credit-changing operations maintain the account balance. A profile
+            // read must not lock/rewrite the account and every activation key.
+            UserAccount user = p.user();
             return ApiResponse.success(new AuthResponse(
                     null,
                     user.getId(),
@@ -121,7 +123,8 @@ public class AuthController {
                     user.getRole(),
                     user.getTotalCredits(),
                     user.getUsedCredits(),
-                    user.getRemainingCredits()));
+                    user.getRemainingCredits(),
+                    user.getAvatarPath()));
         }
         return ApiResponse.success(new AuthResponse(
                 null,
