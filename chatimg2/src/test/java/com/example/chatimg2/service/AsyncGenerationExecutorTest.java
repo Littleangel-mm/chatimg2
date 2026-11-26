@@ -19,6 +19,15 @@ import static org.mockito.Mockito.when;
 @ExtendWith(MockitoExtension.class)
 class AsyncGenerationExecutorTest {
 
+    @Test
+    void failedImageEditPreservesTheActionableGroupPermissionMessage() {
+        var failure = new com.example.chatimg2.exception.ApiCallException(403, "permission_error", "", false,
+                "Image generation is not enabled for this group",
+                "生图服务当前密钥分组未开通生图权限，请联系管理员");
+        String message = ReflectionTestUtils.invokeMethod(executor, "resolveUserMessage", "img2img", failure);
+        org.junit.jupiter.api.Assertions.assertEquals(failure.getUserMessage(), message);
+    }
+
     @Mock
     private ImageApiClient imageApiClient;
     @Mock

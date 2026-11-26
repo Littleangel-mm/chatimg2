@@ -119,6 +119,12 @@ public class AsyncGenerationExecutor {
         if (contentPolicyMessage != null) {
             return contentPolicyMessage;
         }
+        for (Throwable current = error; current != null; current = current.getCause()) {
+            if (current instanceof com.example.chatimg2.exception.AppException appError
+                    && appError.getUserMessage() != null && !appError.getUserMessage().isBlank()) {
+                return appError.getUserMessage();
+            }
+        }
         return "img2img".equals(generationType) ? IMG2IMG_USER_ERROR : TEXT2IMG_USER_ERROR;
     }
 

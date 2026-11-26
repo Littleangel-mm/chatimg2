@@ -79,4 +79,23 @@ class ImageApiErrorClassifierTest {
     private ImageApiErrorClassifier.ApiErrorDetails parse(String body) {
         return ImageApiErrorClassifier.parse(objectMapper, body);
     }
+
+    @Test
+    void disabledGenerationGroupExplainsThePermissionProblem() {
+        var details = parse("""
+                {"error":{"type":"permission_error","message":"Image generation is not enabled for this group"}}
+                """);
+        assertFalse(ImageApiErrorClassifier.isRetryable(403, details));
+        assertEquals("生图服务当前密钥分组未开通生图权限，请联系管理员",
+                ImageApiErrorClassifier.userMessage(403, details));
+    }
+
+    @Test
+    void upstreamQuotaIsDistinctFromWebsiteCredits() {
+        var details = parse("""
+                {"error":{"code":"insufficient_quota","message":"Insufficient quota"}}
+                """);
+        assertFalse(ImageApiErrorClassifier.isRetryable(429, details));
+        assertEquals("生图服务上游额度不足，请联系管理员", ImageApiErrorClassifier.userMessage(429, details));
+    }
 }

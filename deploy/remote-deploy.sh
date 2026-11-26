@@ -10,6 +10,14 @@ checksum=$2
 exec 9>"$base/.deploy.lock"
 flock -n 9 || { echo 'Another deployment is running'; exit 1; }
 cd "$base"
+# A legacy panel export may write comment lines as `; comment`. Docker Compose
+# treats those as malformed dotenv assignments. Preserve the original first.
+if grep -q '^;' "$base/.env" 2>/dev/null; then
+    env_backup="$base/.env.before-compose-$(basename "$stage")"
+    cp -p "$base/.env" "$env_backup"
+    sed -i 's/^;/#/' "$base/.env"
+    echo "Normalized legacy dotenv comment lines; backup: $env_backup"
+fi
 # Compose errors can echo dotenv secrets; retain diagnostics privately on the server.
 if ! docker compose -f compose.yml config --quiet >"$stage/compose-check.log" 2>&1; then
     echo "Compose configuration invalid. No application changes made. Private diagnostic: $stage/compose-check.log"

@@ -96,6 +96,13 @@ final class ImageApiErrorClassifier {
         if (isModelNotFound(details)) {
             return "当前生图模型暂不可用，请联系管理员";
         }
+        if (combined(details).contains("image generation is not enabled for this group")) {
+            return "生图服务当前密钥分组未开通生图权限，请联系管理员";
+        }
+        if ("insufficient_quota".equals(normalize(details.code()))
+                || combined(details).contains("insufficient quota")) {
+            return "生图服务上游额度不足，请联系管理员";
+        }
         if (httpStatus == 401 || httpStatus == 403) {
             return "生图服务认证失败，请联系管理员";
         }

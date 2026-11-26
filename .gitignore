@@ -6,6 +6,7 @@
 # Java
 chatimg2/target/
 chatseedance2/target/
+chatcommon/target/
 *.class
 *.jar
 

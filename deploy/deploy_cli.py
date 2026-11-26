@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def run(command, cwd=ROOT):
     with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1) as process:
+                          stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1) as process:
         for line in process.stdout:
             print(line, end="", flush=True)
         status = process.wait()
@@ -186,6 +186,11 @@ class LoggedStream:
 
 
 if __name__ == "__main__":
+    # Vite/Maven emit Unicode glyphs; Windows terminals may still advertise GBK.
+    # Reconfigure the console before the tee wrapper so a cosmetic glyph never aborts deployment.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     log_dir = ROOT / "deploy/logs"
     log_dir.mkdir(exist_ok=True)
     log_path = log_dir / (time.strftime("deploy-%Y%m%d-%H%M%S") + f"-{os.getpid()}.log")

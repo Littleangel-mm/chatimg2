@@ -40,8 +40,8 @@ export function friendlyGenerationError(message, record = null) {
   if (policyAdvice) return `${POLICY_ADVICE_PREFIX}${policyAdvice}`
 
   const rawApiError = /API|503|model_not_found|No available channel|request id|distributor|GPT-Pro/i.test(text)
-  if (record?.generationType === 'img2img' || rawApiError) {
-    return '生成失败，请更换图片重试'
+  if (rawApiError) {
+    return '生图服务请求失败，请联系管理员'
   }
   return text || '生成失败'
 }
